@@ -13,7 +13,7 @@ import (
 	"github.com/zclconf/go-cty/cty"
 
 	"mlb/backend"
-	"mlb/config"
+	"mlb/config/validation"
 	"mlb/module"
 )
 
@@ -59,7 +59,8 @@ func validateWRRBalancerConfig(tc *module.Config) hcl.Diagnostics {
 	configBody := &WRRBalancerConfig{}
 	diags := gohcl.DecodeBody(tc.Config, tc.Ctx, configBody)
 
-	config.CheckDuration(&diags, configBody.Timeout, "timeout")
+	validation.CheckRequiredString(&diags, configBody.Source, "source")
+	validation.CheckDuration(&diags, configBody.Timeout, "timeout")
 
 	return diags
 }

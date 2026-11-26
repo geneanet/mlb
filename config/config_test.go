@@ -2,6 +2,7 @@
 package config_test
 
 import (
+	"fmt"
 	"io"
 	_ "mlb/backends_inventory/consul"
 	_ "mlb/backends_inventory/static"
@@ -9,11 +10,17 @@ import (
 	_ "mlb/backends_processor/mysql"
 	_ "mlb/backends_processor/redis"
 	_ "mlb/backends_processor/simple_filter"
+	_ "mlb/balancer/wlc"
 	_ "mlb/balancer/wrr"
 	"mlb/config"
+	"mlb/config/validation"
+	"mlb/metrics"
+	"mlb/module"
 	_ "mlb/proxy/memcache"
 	_ "mlb/proxy/redis"
 	_ "mlb/proxy/tcp"
+	"mlb/system"
+	"mlb/testutil"
 	"os"
 	"path/filepath"
 	"testing"
@@ -21,6 +28,167 @@ import (
 	"github.com/hashicorp/hcl/v2"
 	"github.com/zclconf/go-cty/cty"
 )
+
+func TestConfigurationValidation(t *testing.T) {
+	for _, tc := range []struct {
+		category string
+		kind     string
+		body     string
+		attr     string
+		bad      string
+		good     string
+	}{
+		{"backends_inventory", "consul", `service = "test"`, "url", `"localhost:8500"`, `"https://localhost:8500"`},
+		{"backends_inventory", "consul", `url = "http://localhost:8500"`, "service", `" "`, `"test"`},
+		{"backends_inventory", "consul", "url = \"http://localhost:8500\"\nservice = \"test\"", "backoff_factor", "0.5", "0"},
+		{"backends_inventory", "static", "", "hosts", `["localhost"]`, `["localhost:6379"]`},
+		{"backends_processor", "consul_kv", `url = "http://localhost:8500"`, "source", `""`, `"test"`},
+		{"backends_processor", "mysql", `source = "test"`, "retry_backoff_factor", "-1", "1.5"},
+		{"backends_processor", "redis", `source = "test"`, "backoff_factor", "0.5", "1"},
+		{"backends_processor", "simple_filter", "source = \"test\"\ncondition = true", "limit", "-1", "0"},
+		{"backends_processor", "simple_filter", "source = \"test\"\ncondition = true", "sort_order", `"ascending"`, `"DESC"`},
+		{"balancer", "wrr", "source = \"test\"\nweight = 1", "timeout", `"-1s"`, `"0s"`},
+		{"balancer", "wlc", "source = \"test\"\nweight = 1", "timeout", `"-1s"`, `"0s"`},
+		{"proxy", "tcp", `source = "test"`, "addresses", `["localhost"]`, `["unix:/tmp/mlb.sock", "[::1]:0"]`},
+		{"proxy", "tcp", `source = "test"`, "client_timeout", `"-1s"`, `"0s"`},
+		{"proxy", "tcp", `source = "test"`, "buffer_size", `"18446744073709551617"`, `"16kb"`},
+		{"proxy", "redis", `source = "test"`, "preconnect", "-1", "0"},
+		{"proxy", "redis", `source = "test"`, "healthcheck_timeout", `"0s"`, `"1ms"`},
+		{"proxy", "redis", `source = "test"`, "reset_timeout", `"0s"`, `"1ms"`},
+		{"proxy", "redis", `source = "test"`, "max_reused_buffer_size", `"8kb"`, `"16kb"`},
+		{"proxy", "memcache", `source = "test"`, "client_queue_size", "-1", "0"},
+		{"proxy", "memcache", `source = "test"`, "backend_input_queue_size", "-1", "0"},
+		{"proxy", "memcache", `source = "test"`, "backend_inflight_queue_size", "-1", "0"},
+		{"proxy", "memcache", `source = "test"`, "max_fields_per_command", "-1", "0"},
+		{"proxy", "memcache", `source = "test"`, "backend_min_connections", "-1", "0"},
+		{"proxy", "memcache", "source = \"test\"\nbackend_min_connections = 3", "backend_max_connections", "2", "0"},
+		{"proxy", "memcache", `source = "test"`, "backend_max_connections", "-1", "1"},
+		{"system", "", "", "gomaxprocs", "-1", "0"},
+		{"system", "", "", "pid_file", `"/tmp/pid\u0000"`, `""`},
+		{"metrics", "", `shutdown_timeout = "1s"`, "address", `"unix:"`, `":0"`},
+		{"metrics", "", `address = ":0"`, "shutdown_timeout", `"0s"`, `"1s"`},
+	} {
+		for _, valid := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/%s/%s/%t", tc.category, tc.kind, tc.attr, valid), func(t *testing.T) {
+				value := tc.bad
+				if valid {
+					value = tc.good
+				}
+				header := tc.category
+				if tc.kind != "" {
+					header += fmt.Sprintf(" %q \"test\"", tc.kind)
+				}
+				block := testutil.ParseHCL(t, fmt.Sprintf("%s {\n%s\n%s = %s\n}", header, tc.body, tc.attr, value))
+				var diags hcl.Diagnostics
+				switch tc.category {
+				case "system":
+					_, diags = system.DecodeConfigBlock(block, nil)
+				case "metrics":
+					_, diags = metrics.DecodeConfigBlock(block, nil)
+				default:
+					_, diags = module.DecodeConfigBlock(block, &hcl.EvalContext{}, tc.category)
+				}
+				if diags.HasErrors() == valid {
+					t.Fatalf("valid=%v, diagnostics=%v", valid, diags)
+				}
+			})
+		}
+	}
+}
+
+func TestEmptyConfigurationIDs(t *testing.T) {
+	for _, tc := range []struct {
+		category string
+		config   string
+	}{
+		{"backends_inventory", `backends_inventory "static" "" { hosts = [] }`},
+		{"backends_processor", `backends_processor "consul_kv" "test" {
+			source = "test"
+			url = "http://localhost:8500"
+			value "" {
+				consul_key = "key"
+				default = ""
+			}
+		}`},
+	} {
+		block := testutil.ParseHCL(t, tc.config)
+		if _, diags := module.DecodeConfigBlock(block, &hcl.EvalContext{}, tc.category); !diags.HasErrors() {
+			t.Errorf("%s: empty ID was accepted", tc.category)
+		}
+	}
+}
+
+func TestPositivePollingIntervals(t *testing.T) {
+	for _, mod := range []struct {
+		category string
+		name     string
+		body     string
+		attrs    []string
+	}{
+		{"backends_inventory", "consul", `url = "http://localhost:8500"
+service = "test"`, []string{"period", "max_period"}},
+		{"backends_processor", "consul_kv", `source = "test"
+url = "http://localhost:8500"`, []string{"period", "max_period"}},
+		{"backends_processor", "mysql", `source = "test"
+connect_timeout = "0s"
+read_timeout = "0s"
+write_timeout = "0s"
+conn_max_lifetime = "0s"`, []string{"period", "max_period", "retry_period", "retry_max_period"}},
+		{"backends_processor", "redis", `source = "test"
+connect_timeout = "0s"
+read_timeout = "0s"
+write_timeout = "0s"`, []string{"period", "max_period", "retry_period", "retry_max_period"}},
+		{"proxy", "redis", `source = "test"
+idle_timeout = "0s"`, []string{"idle_cleanup_period"}},
+	} {
+		for _, attr := range mod.attrs {
+			for _, value := range []string{"", "1ms", "0s", "-1s", "invalid"} {
+				t.Run(mod.category+"/"+mod.name+"/"+attr+"/"+value, func(t *testing.T) {
+					body := mod.body
+					if value != "" {
+						body += fmt.Sprintf("\n%s = %q", attr, value)
+					}
+					block := testutil.ParseHCL(t, fmt.Sprintf("%s %q \"test\" {\n%s\n}", mod.category, mod.name, body))
+					_, diags := module.DecodeConfigBlock(block, &hcl.EvalContext{}, mod.category)
+					wantErr := value != "" && value != "1ms"
+					if diags.HasErrors() != wantErr {
+						t.Fatalf("unexpected validation result: %v", diags)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestCheckPositiveIntegerMinimum(t *testing.T) {
+	for _, value := range []int{4, 5, 6} {
+		t.Run(fmt.Sprint(value), func(t *testing.T) {
+			var diags hcl.Diagnostics
+			validation.CheckPositiveInteger(&diags, value, "capacity", 5)
+			if diags.HasErrors() != (value < 5) {
+				t.Fatalf("unexpected validation result: %v", diags)
+			}
+		})
+	}
+}
+
+func TestNonNegativeRetryAttempts(t *testing.T) {
+	for _, name := range []string{"mysql", "redis"} {
+		for _, attempts := range []int{-1, 0, 1, 3} {
+			t.Run(fmt.Sprintf("%s/%d", name, attempts), func(t *testing.T) {
+				block := testutil.ParseHCL(t, fmt.Sprintf(`
+backends_processor %q "test" {
+	source = "test"
+	retry_max_attempts = %d
+}`, name, attempts))
+				_, diags := module.DecodeConfigBlock(block, &hcl.EvalContext{}, "backends_processor")
+				if diags.HasErrors() != (attempts < 0) {
+					t.Fatalf("unexpected validation result: %v", diags)
+				}
+			})
+		}
+	}
+}
 
 func TestCheckByteSize(t *testing.T) {
 	for _, tt := range []struct {
@@ -43,7 +211,7 @@ func TestCheckByteSize(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var diags hcl.Diagnostics
-			config.CheckByteSize(&diags, tt.value, "buffer_size")
+			validation.CheckByteSize(&diags, tt.value, "buffer_size")
 			if diags.HasErrors() != tt.wantErr {
 				t.Fatalf("unexpected validation result: %v", diags)
 			}
@@ -188,21 +356,21 @@ func TestCheckDuration(t *testing.T) {
 	diags := hcl.Diagnostics{}
 
 	// Valid durations
-	config.CheckDuration(&diags, "1s", "test")
-	config.CheckDuration(&diags, "500ms", "test")
-	config.CheckDuration(&diags, "", "test") // Optional/empty should be valid
+	validation.CheckDuration(&diags, "1s", "test")
+	validation.CheckDuration(&diags, "500ms", "test")
+	validation.CheckDuration(&diags, "", "test") // Optional/empty should be valid
 	if diags.HasErrors() {
 		t.Errorf("Unexpected errors for valid durations: %s", diags.Error())
 	}
 
 	// Invalid durations
-	config.CheckDuration(&diags, "invalid", "test_invalid")
+	validation.CheckDuration(&diags, "invalid", "test_invalid")
 	if !diags.HasErrors() {
 		t.Error("Expected error for invalid duration 'invalid'")
 	}
 
 	diags = hcl.Diagnostics{}
-	config.CheckDuration(&diags, "10", "test_no_unit") // Missing unit
+	validation.CheckDuration(&diags, "10", "test_no_unit") // Missing unit
 	if !diags.HasErrors() {
 		t.Error("Expected error for invalid duration '10'")
 	}

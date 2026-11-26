@@ -1,6 +1,7 @@
 package system
 
 import (
+	"mlb/config/validation"
 	"runtime"
 	"syscall"
 
@@ -30,6 +31,8 @@ func DecodeConfigBlock(block *hcl.Block, ctx *hcl.EvalContext) (*SystemConfig, h
 		SystemdNotifyReloading: true,
 	}
 	diag := gohcl.DecodeBody(block.Body, ctx, c)
+	validation.CheckPositiveInteger(&diag, c.GoMaxProcs, "gomaxprocs")
+	validation.CheckPath(&diag, c.PIDFile, "pid_file")
 	return c, diag
 }
 

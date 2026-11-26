@@ -2,6 +2,7 @@ package static
 
 import (
 	"context"
+	"mlb/config/validation"
 	"sync"
 
 	"github.com/hashicorp/hcl/v2"
@@ -36,7 +37,11 @@ type StaticBackendsInventoryConfig struct {
 // validateStaticBackendsInventoryConfig validates the static backends configuration.
 func validateStaticBackendsInventoryConfig(tc *module.Config) hcl.Diagnostics {
 	config := &StaticBackendsInventoryConfig{}
-	return gohcl.DecodeBody(tc.Config, tc.Ctx, config)
+	diags := gohcl.DecodeBody(tc.Config, tc.Ctx, config)
+	for _, address := range config.Hosts {
+		validation.CheckAddress(&diags, address, "hosts")
+	}
+	return diags
 }
 
 // parseStaticBackendsInventoryConfig parses the static backends configuration.

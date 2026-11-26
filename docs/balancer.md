@@ -2,6 +2,8 @@
 
 Balancers are responsible for selecting a backend for a given request or connection. They sit between processors and proxies.
 
+Sources must be non-empty and timeouts must be non-negative. See the [shared validation rules](configuration.md#validation-rules).
+
 ## WRR (Weighted Round-Robin) Balancer
 
 The `wrr` balancer distributes traffic among backends according to a weight determined by an HCL expression. It uses a **Smooth Weighted Round-Robin** algorithm (similar to NGINX) and is implemented with a **lock-free** design for maximum performance.

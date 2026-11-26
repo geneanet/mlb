@@ -3,6 +3,7 @@ package simple_filter
 import (
 	"context"
 	"mlb/backend"
+	"mlb/config/validation"
 	"mlb/module"
 	"sort"
 	"strings"
@@ -51,7 +52,15 @@ type SimpleFilterConfig struct {
 
 func validateSimpleFilterConfig(tc *module.Config) hcl.Diagnostics {
 	config := &SimpleFilterConfig{}
-	return gohcl.DecodeBody(tc.Config, tc.Ctx, config)
+	diags := gohcl.DecodeBody(tc.Config, tc.Ctx, config)
+	validation.CheckRequiredString(&diags, config.Source, "source")
+	if config.Limit != nil {
+		validation.CheckPositiveInteger(&diags, *config.Limit, "limit")
+	}
+	if config.SortOrder != nil {
+		validation.CheckOneOf(&diags, strings.ToLower(*config.SortOrder), "sort_order", "asc", "desc")
+	}
+	return diags
 }
 
 func parseSimpleFilterConfig(tc *module.Config) *SimpleFilterConfig {

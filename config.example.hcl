@@ -1,3 +1,6 @@
+// Durations, byte sizes, queue sizes, and connection counts cannot be negative.
+// Backoff factors must be finite and >= 1; 0 selects the default.
+// Consul URLs must use HTTP(S), without query parameters or fragments.
 metrics {
   address = "127.0.0.1:2112"
   // enable_pprof = false
@@ -13,6 +16,8 @@ system {
   // systemd_notify_reloading = true
 }
 
+// Polling and retry intervals must be strictly positive.
+// retry_max_attempts must be non-negative; 0 selects the default of 3 attempts.
 backends_inventory "consul" "mysql" {
   url = "http://localhost:8500"
   service = "mysql"

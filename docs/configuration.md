@@ -2,6 +2,14 @@
 
 The MLB configuration file uses the HCL (HashiCorp Configuration Language) format. This document describes the top-level configuration blocks.
 
+## Validation Rules
+
+Use `mlb -config config.hcl -configtest` to check a configuration before starting MLB. Invalid values are reported with an error.
+
+Durations, sizes, and counts must be non-negative. Some options require a strictly positive value; the meaning of zero and any additional constraints are documented with each option.
+
+A successful check does not guarantee that the configured services are reachable or that the required system permissions are available.
+
 ## Network Addresses
 
 Most configuration blocks that require a listening address (like `metrics` or `proxy`) support both TCP and Unix domain sockets.
@@ -49,7 +57,7 @@ system {
 - `pid_file` (string, optional): Path to a file where MLB will write its process ID.
 - `rlimit` (block, optional): Configures resource limits.
     - `nofile` (number, optional): Sets the maximum number of open file descriptors (`RLIMIT_NOFILE`). Defaults to the system's current limit.
-- `gomaxprocs` (number, optional): Sets the `GOMAXPROCS` value, which limits the number of operating system threads that can execute user-level Go code simultaneously. Defaults to the number of logical CPUs.
+- `gomaxprocs` (number, optional): Sets the `GOMAXPROCS` value, which limits the number of operating system threads that can execute user-level Go code simultaneously. Must be non-negative; zero leaves the current runtime setting unchanged.
 - `systemd_notify_ready` (boolean, optional): If `true`, MLB will send `SdNotifyReady` to systemd and update the `MAINPID` when it completes initialization. Defaults to `true`.
 - `systemd_notify_reloading` (boolean, optional): If `true`, MLB will send `SdNotifyReloading` to systemd when it receives a `SIGHUP` signal to reload configuration. Defaults to `true`.
 

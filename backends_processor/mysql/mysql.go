@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"mlb/backend"
-	"mlb/config"
+	"mlb/config/validation"
 	"mlb/misc"
 	"mlb/module"
 	"sync"
@@ -99,20 +99,24 @@ func validateMySQLCheckerConfig(tc *module.Config) hcl.Diagnostics {
 	configBody := &MySQLCheckerConfig{}
 	diags := gohcl.DecodeBody(tc.Config, tc.Ctx, configBody)
 
-	config.CheckDuration(&diags, configBody.Period, "period")
-	config.CheckDuration(&diags, configBody.MaxPeriod, "max_period")
-	config.CheckDuration(&diags, configBody.ConnectTimeout, "connect_timeout")
-	config.CheckDuration(&diags, configBody.ReadTimeout, "read_timeout")
-	config.CheckDuration(&diags, configBody.WriteTimeout, "write_timeout")
-	config.CheckDuration(&diags, configBody.ConnMaxLifetime, "conn_max_lifetime")
-	config.CheckDuration(&diags, configBody.RetryPeriod, "retry_period")
-	config.CheckDuration(&diags, configBody.RetryMaxPeriod, "retry_max_period")
-	if configBody.FailureThreshold != nil && *configBody.FailureThreshold < 1 {
-		diags = append(diags, &hcl.Diagnostic{
-			Severity: hcl.DiagError,
-			Summary:  "Invalid failure_threshold",
-			Detail:   "failure_threshold must be at least 1.",
-		})
+	validation.CheckRequiredString(&diags, configBody.Source, "source")
+	if configBody.BackoffFactor != 0 {
+		validation.CheckPositiveFloat(&diags, configBody.BackoffFactor, "backoff_factor", 1)
+	}
+	if configBody.RetryBackoffFactor != 0 {
+		validation.CheckPositiveFloat(&diags, configBody.RetryBackoffFactor, "retry_backoff_factor", 1)
+	}
+	validation.CheckPositiveDuration(&diags, configBody.Period, "period")
+	validation.CheckPositiveDuration(&diags, configBody.MaxPeriod, "max_period")
+	validation.CheckDuration(&diags, configBody.ConnectTimeout, "connect_timeout")
+	validation.CheckDuration(&diags, configBody.ReadTimeout, "read_timeout")
+	validation.CheckDuration(&diags, configBody.WriteTimeout, "write_timeout")
+	validation.CheckDuration(&diags, configBody.ConnMaxLifetime, "conn_max_lifetime")
+	validation.CheckPositiveDuration(&diags, configBody.RetryPeriod, "retry_period")
+	validation.CheckPositiveDuration(&diags, configBody.RetryMaxPeriod, "retry_max_period")
+	validation.CheckPositiveInteger(&diags, configBody.RetryMaxAttempts, "retry_max_attempts")
+	if configBody.FailureThreshold != nil {
+		validation.CheckPositiveInteger(&diags, *configBody.FailureThreshold, "failure_threshold", 1)
 	}
 
 	return diags

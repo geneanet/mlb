@@ -64,6 +64,14 @@ func TestParseByteSize(t *testing.T) {
 		{"", 0, true},
 		{"invalid", 0, true},
 		{"1xb", 0, true},
+		{"0.5b", 0, true},
+		{"010", 10, false},
+		{"08kb", 8 * 1024, false},
+		{"-0.1b", 0, true},
+		{"9223372036854775807", math.MaxInt64, false},
+		{"9223372036854775808", 0, true},
+		{"18446744073709551617", 0, true},
+		{"999999999999999999999tb", 0, true},
 	}
 
 	for _, tt := range tests {
@@ -87,6 +95,8 @@ func TestFromCtyByteSize(t *testing.T) {
 		{cty.NumberIntVal(1024), 1024, false},
 		{cty.StringVal("1kb"), 1024, false},
 		{cty.StringVal("64kb"), 64 * 1024, false},
+		{cty.StringVal(fmt.Sprintf("%d", math.MaxInt)), math.MaxInt, false},
+		{cty.StringVal(fmt.Sprintf("%d", uint64(math.MaxInt)+1)), 0, true},
 		{cty.NullVal(cty.Number), 0, false},
 		{cty.UnknownVal(cty.Number), 0, false},
 		{cty.StringVal("invalid"), 0, true},

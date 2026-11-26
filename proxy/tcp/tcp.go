@@ -5,7 +5,7 @@ import (
 	"errors"
 	"io"
 	"mlb/backend"
-	"mlb/config"
+	"mlb/config/validation"
 	"mlb/metrics"
 	"mlb/misc"
 	"mlb/module"
@@ -91,14 +91,26 @@ func validateTCPProxyConfig(tc *module.Config) hcl.Diagnostics {
 			Detail:   "Either 'sources' or 'source' must be defined.",
 		})
 	}
+	for _, source := range configBody.Sources {
+		validation.CheckRequiredString(&diags, source, "sources")
+	}
+	if configBody.Source != "" {
+		validation.CheckRequiredString(&diags, configBody.Source, "source")
+	}
+	if configBody.BackupSource != "" {
+		validation.CheckRequiredString(&diags, configBody.BackupSource, "backup_source")
+	}
+	for _, address := range configBody.Addresses {
+		validation.CheckAddress(&diags, address, "addresses", true)
+	}
 
-	config.CheckDuration(&diags, configBody.ConnectTimeout, "connect_timeout")
-	config.CheckDuration(&diags, configBody.ClientTimeout, "client_timeout")
-	config.CheckDuration(&diags, configBody.ServerTimeout, "server_timeout")
-	config.CheckDuration(&diags, configBody.CloseTimeout, "close_timeout")
-	config.CheckDuration(&diags, configBody.TimeoutMargin, "timeout_margin")
-	config.CheckDuration(&diags, configBody.BackendTCPKeepAlive, "backend_tcp_keepalive")
-	config.CheckByteSize(&diags, configBody.BufferSize, "buffer_size")
+	validation.CheckDuration(&diags, configBody.ConnectTimeout, "connect_timeout")
+	validation.CheckDuration(&diags, configBody.ClientTimeout, "client_timeout")
+	validation.CheckDuration(&diags, configBody.ServerTimeout, "server_timeout")
+	validation.CheckDuration(&diags, configBody.CloseTimeout, "close_timeout")
+	validation.CheckDuration(&diags, configBody.TimeoutMargin, "timeout_margin")
+	validation.CheckDuration(&diags, configBody.BackendTCPKeepAlive, "backend_tcp_keepalive")
+	validation.CheckByteSize(&diags, configBody.BufferSize, "buffer_size")
 
 	return diags
 }

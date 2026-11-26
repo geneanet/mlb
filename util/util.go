@@ -3,8 +3,8 @@ package util
 import (
 	"fmt"
 	"math"
+	"math/big"
 	"regexp"
-	"strconv"
 	"strings"
 
 	"github.com/zclconf/go-cty/cty"
@@ -93,12 +93,15 @@ func ParseByteSize(s string) (int64, error) {
 		return 0, fmt.Errorf("missing value in byte size %q", s)
 	}
 
-	val, err := strconv.ParseFloat(valStr, 64)
-	if err != nil {
-		return 0, fmt.Errorf("invalid number %q: %w", valStr, err)
+	val, ok := new(big.Rat).SetString(valStr)
+	if !ok {
+		return 0, fmt.Errorf("invalid number %q", valStr)
 	}
-
-	return int64(val * float64(multiplier)), nil
+	val.Mul(val, big.NewRat(multiplier, 1))
+	if !val.IsInt() || !val.Num().IsInt64() {
+		return 0, fmt.Errorf("byte size %q must be a whole number of bytes within int64 range", s)
+	}
+	return val.Num().Int64(), nil
 }
 
 // FromCtyByteSize converts a cty.Value to an int representing a byte size.
@@ -118,7 +121,11 @@ func FromCtyByteSize(v cty.Value) (int, error) {
 		if err != nil {
 			return 0, err
 		}
-		return int(val), nil
+		size := int(val)
+		if int64(size) != val {
+			return 0, fmt.Errorf("byte size is out of range for int")
+		}
+		return size, nil
 	default:
 		return 0, fmt.Errorf("unexpected type %s for byte size", v.Type().FriendlyName())
 	}

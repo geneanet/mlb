@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"io"
 	"mlb/backend"
-	"mlb/config"
+	"mlb/config/validation"
 	"mlb/metrics"
 	"mlb/misc"
 	"mlb/module"
@@ -103,16 +103,21 @@ type Metrics struct {
 func validateMemcacheProxyConfig(tc *module.Config) hcl.Diagnostics {
 	configBody := &MemcacheProxyConfig{}
 	diags := gohcl.DecodeBody(tc.Config, tc.Ctx, configBody)
-	config.CheckDuration(&diags, configBody.ConnectTimeout, "connect_timeout")
-	config.CheckDuration(&diags, configBody.CloseTimeout, "close_timeout")
-	config.CheckDuration(&diags, configBody.BackendTCPKeepAlive, "backend_tcp_keepalive")
-	config.CheckByteSize(&diags, configBody.BufferSize, "buffer_size")
-	if configBody.BackendMinConnections > 0 && configBody.BackendMaxConnections > 0 && configBody.BackendMaxConnections < configBody.BackendMinConnections {
-		diags = append(diags, &hcl.Diagnostic{
-			Severity: hcl.DiagError,
-			Summary:  "Invalid connection pool configuration",
-			Detail:   "backend_max_connections must be greater than or equal to backend_min_connections",
-		})
+	validation.CheckRequiredString(&diags, configBody.Source, "source")
+	for _, address := range configBody.Addresses {
+		validation.CheckAddress(&diags, address, "addresses", true)
+	}
+	validation.CheckDuration(&diags, configBody.ConnectTimeout, "connect_timeout")
+	validation.CheckDuration(&diags, configBody.CloseTimeout, "close_timeout")
+	validation.CheckDuration(&diags, configBody.BackendTCPKeepAlive, "backend_tcp_keepalive")
+	validation.CheckByteSize(&diags, configBody.BufferSize, "buffer_size")
+	validation.CheckPositiveInteger(&diags, configBody.ClientQueueSize, "client_queue_size")
+	validation.CheckPositiveInteger(&diags, configBody.BackendInputQueueSize, "backend_input_queue_size")
+	validation.CheckPositiveInteger(&diags, configBody.BackendInflightQueueSize, "backend_inflight_queue_size")
+	validation.CheckPositiveInteger(&diags, configBody.BackendMinConnections, "backend_min_connections")
+	validation.CheckPositiveInteger(&diags, configBody.MaxFieldsPerCommand, "max_fields_per_command")
+	if configBody.BackendMaxConnections != 0 {
+		validation.CheckPositiveInteger(&diags, configBody.BackendMaxConnections, "backend_max_connections", max(1, configBody.BackendMinConnections))
 	}
 	return diags
 }

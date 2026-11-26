@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"io"
 	"mlb/backend"
-	"mlb/config"
+	"mlb/config/validation"
 	"mlb/misc"
 	"mlb/module"
 	"net/http"
@@ -76,9 +76,17 @@ func validateConsulKVConfig(tc *module.Config) hcl.Diagnostics {
 	configBody := &ConsulKVConfig{}
 	diags := gohcl.DecodeBody(tc.Config, tc.Ctx, configBody)
 
-	config.CheckDuration(&diags, configBody.Period, "period")
-	config.CheckDuration(&diags, configBody.MaxPeriod, "max_period")
-	config.CheckPositiveDuration(&diags, configBody.Timeout, "timeout")
+	validation.CheckRequiredString(&diags, configBody.Source, "source")
+	validation.CheckURL(&diags, configBody.URL, "url")
+	for _, value := range configBody.Values {
+		validation.CheckRequiredString(&diags, value.ID, "value id")
+	}
+	if configBody.BackoffFactor != 0 {
+		validation.CheckPositiveFloat(&diags, configBody.BackoffFactor, "backoff_factor", 1)
+	}
+	validation.CheckPositiveDuration(&diags, configBody.Period, "period")
+	validation.CheckPositiveDuration(&diags, configBody.MaxPeriod, "max_period")
+	validation.CheckPositiveDuration(&diags, configBody.Timeout, "timeout")
 
 	return diags
 }

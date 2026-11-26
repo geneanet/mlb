@@ -3,6 +3,7 @@ package module
 import (
 	"context"
 	"fmt"
+	"mlb/config/validation"
 	"mlb/system"
 	"sync"
 
@@ -120,6 +121,7 @@ func DecodeConfigBlock(block *hcl.Block, ctx *hcl.EvalContext, category string) 
 		Ctx:      ctx,
 	}
 	diags := f.validate(tc)
+	validation.CheckRequiredString(&diags, tc.Name, "id")
 	return tc, diags
 }
 

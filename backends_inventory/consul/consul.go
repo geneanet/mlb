@@ -18,7 +18,7 @@ import (
 	"github.com/zclconf/go-cty/cty/gocty"
 
 	"mlb/backend"
-	"mlb/config"
+	"mlb/config/validation"
 	"mlb/misc"
 	"mlb/module"
 )
@@ -82,9 +82,14 @@ func validateConsulBackendsInventoryConfig(tc *module.Config) hcl.Diagnostics {
 	configBody := &ConsulBackendsInventoryConfig{}
 	diags := gohcl.DecodeBody(tc.Config, tc.Ctx, configBody)
 
-	config.CheckDuration(&diags, configBody.Period, "period")
-	config.CheckDuration(&diags, configBody.MaxPeriod, "max_period")
-	config.CheckPositiveDuration(&diags, configBody.Timeout, "timeout")
+	validation.CheckURL(&diags, configBody.URL, "url")
+	validation.CheckRequiredString(&diags, configBody.Service, "service")
+	if configBody.BackoffFactor != 0 {
+		validation.CheckPositiveFloat(&diags, configBody.BackoffFactor, "backoff_factor", 1)
+	}
+	validation.CheckPositiveDuration(&diags, configBody.Period, "period")
+	validation.CheckPositiveDuration(&diags, configBody.MaxPeriod, "max_period")
+	validation.CheckPositiveDuration(&diags, configBody.Timeout, "timeout")
 
 	return diags
 }

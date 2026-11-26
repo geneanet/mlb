@@ -3,6 +3,7 @@ package metrics
 import (
 	"context"
 	"errors"
+	"mlb/config/validation"
 	"mlb/system"
 	"net/http"
 	"net/http/pprof"
@@ -25,15 +26,9 @@ type MetricsConfig struct {
 func DecodeConfigBlock(block *hcl.Block, ctx *hcl.EvalContext) (*MetricsConfig, hcl.Diagnostics) {
 	c := &MetricsConfig{ShutdownTimeout: "5s"}
 	diag := gohcl.DecodeBody(block.Body, ctx, c)
-	timeout, err := time.ParseDuration(c.ShutdownTimeout)
-	if err != nil || timeout <= 0 {
-		diag = append(diag, &hcl.Diagnostic{
-			Severity: hcl.DiagError,
-			Summary:  "Invalid metrics shutdown_timeout",
-			Detail:   "shutdown_timeout must be a positive duration such as 5s.",
-			Subject:  &block.DefRange,
-		})
-	}
+	validation.CheckAddress(&diag, c.Address, "address", true)
+	validation.CheckRequiredString(&diag, c.ShutdownTimeout, "shutdown_timeout")
+	validation.CheckPositiveDuration(&diag, c.ShutdownTimeout, "shutdown_timeout")
 	return c, diag
 }
 

@@ -2,9 +2,20 @@ package misc
 
 import (
 	"context"
+	"math"
 	"testing"
 	"time"
 )
+
+func TestExponentialBackoff_LargeFactor(t *testing.T) {
+	eb := NewExponentialBackoff(time.Second, time.Duration(math.MaxInt64), math.MaxFloat64)
+	if got := eb.Get(); got != time.Second {
+		t.Fatalf("first duration = %s, want 1s", got)
+	}
+	if got := eb.Get(); got != time.Duration(math.MaxInt64) {
+		t.Fatalf("capped duration = %s, want maximum positive duration", got)
+	}
+}
 
 // TestExponentialBackoff verifies the calculation logic of the ExponentialBackoff helper.
 // It ensures that:

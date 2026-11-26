@@ -1,5 +1,7 @@
 # Proxy
 
+Timeouts, byte sizes, queue sizes, and connection counts must be non-negative. Listener addresses support TCP `host:port` (including bracketed IPv6) and non-empty `unix:` paths. See the [shared validation rules](configuration.md#validation-rules).
+
 Proxies are the frontend of MLB. They listen on network addresses, speak specific protocols, and forward requests to backends.
 
 ## TCP Proxy
@@ -54,14 +56,14 @@ proxy "redis" "my_redis_proxy" {
 - `close_timeout` (duration string, optional): Grace period for existing connections to finish after a shutdown signal. Default: `30s`.
 - `backend_wait_timeout` (duration string, optional): How long to wait for a backend to become available if the backend pool is empty before returning an error to the client. Default: `0s`.
 - `buffer_size` (number or string, optional): Size of the read/write buffers for network I/O. Supports human-readable suffixes like `kb`, `mb`, `gb` (e.g., `"16kb"`). Default: `16384`.
-- `max_reused_buffer_size` (number or string, optional): Maximum capacity of a buffer that can be returned to the pool for reuse. Buffers larger than this will be dropped to save memory. Supports human-readable suffixes. Default: `65536`.
+- `max_reused_buffer_size` (number or string, optional): Maximum capacity of a buffer that can be returned to the pool for reuse. Buffers larger than this will be dropped to save memory. Supports human-readable suffixes. A nonzero value must be at least the effective `buffer_size`; zero selects an automatic default of at least that size. Default: `65536`.
 - `max_message_size` (number or string, optional): Maximum size of one complete encoded Redis message in either direction (client requests and backend responses). Includes RESP headers, terminators, and all nested or streamed elements; pipelined messages are limited separately. Supports human-readable suffixes (e.g., `"64mb"`). Must be greater than zero. Default: `67108864` (64 MiB). Oversized messages are rejected before allocating their declared payload, logged, and the client connection is closed. Increase this limit if large values or aggregate responses require it; it is a per-message limit, not a total memory budget, and memory is allocated only as needed.
-- `preconnect` (number, optional): The number of connections to establish to backends at startup. Default: `0`.
+- `preconnect` (number, optional): The non-negative number of connections to establish to backends at startup. Default: `0`.
 - `idle_timeout` (duration string, optional): How long an unused connection remains in the pool before being closed. Default: `5m`.
-- `idle_cleanup_period` (duration string, optional): The interval at which the proxy checks for and closes idle backend connections that have exceeded the `idle_timeout`. Default: `10s`.
+- `idle_cleanup_period` (duration string, optional): The interval at which the proxy checks for and closes idle backend connections that have exceeded the `idle_timeout`. Must be strictly positive. Default: `10s`.
 - `healthcheck` (boolean, optional): If `true`, the proxy sends a `PING` to verify a connection's health before handing it to a client. Default: `false`.
-- `healthcheck_timeout` (duration, optional): Timeout for the healthcheck operation. Default: `1s`.
-- `reset_timeout` (duration string, optional): Timeout for the `RESET` operation performed when returning a connection to the pool. Default: `2s`.
+- `healthcheck_timeout` (duration, optional): Strictly positive timeout for the healthcheck operation. Default: `1s`.
+- `reset_timeout` (duration string, optional): Strictly positive timeout for the `RESET` operation performed when returning a connection to the pool. Default: `2s`.
 - `backend_tcp_keepalive` (duration string, optional): Timeout for sending TCP keepalive probes to backend connections. Set to `0s` to disable. Default: `5s`.
 - `log_backend_updates` (boolean, optional): If true, logs an INFO message when a backend is added or removed. Default: `false`.
 - `close_on_backend_removal` (boolean, optional): If `true`, client connections are closed if the backend they are connected to is removed from the proxy. Default: `false`.
@@ -101,3 +103,5 @@ proxy "memcache" "my_memcache_proxy" {
 - `max_fields_per_command` (number, optional): The maximum number of space-separated fields allowed in a single Memcache command line. Default: `16`.
 - `flush_backend_when_added` (boolean, optional): If `true`, MLB will send a `flush_all` command to a backend immediately after it is discovered. Useful for ensuring a clean state when adding new cache nodes. Default: `false`.
 - `log_backend_updates` (boolean, optional): If true, logs an INFO message when a backend is added or removed. Default: `false`.
+
+Zero queue sizes, connection counts, and `max_fields_per_command` select their defaults. A nonzero `backend_max_connections` must be at least `backend_min_connections` (whose effective default is `1`).

@@ -36,9 +36,12 @@ func (eb *ExponentialBackoff) Get() time.Duration {
 	duration := eb.currentDuration
 
 	if eb.currentDuration < eb.maxDuration {
-		eb.currentDuration = time.Duration(float64(eb.currentDuration) * eb.backoffFactor)
-		if eb.currentDuration > eb.maxDuration {
+		next := float64(eb.currentDuration) * eb.backoffFactor
+		// Cap before converting to Duration so a large factor cannot overflow.
+		if next >= float64(eb.maxDuration) {
 			eb.currentDuration = eb.maxDuration
+		} else {
+			eb.currentDuration = time.Duration(next)
 		}
 	}
 

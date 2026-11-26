@@ -7,7 +7,6 @@ import (
 	"mlb/system"
 	"mlb/util"
 	"os"
-	"time"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclparse"
@@ -182,54 +181,4 @@ func LoadConfig(path string) (*Config, hcl.Diagnostics) {
 	}
 
 	return c, diags
-}
-
-// CheckDuration validates that a string is a valid duration and appends a diagnostic error if not.
-func CheckDuration(diags *hcl.Diagnostics, val string, name string) {
-	if val != "" {
-		if _, err := time.ParseDuration(val); err != nil {
-			*diags = append(*diags, &hcl.Diagnostic{
-				Severity: hcl.DiagError,
-				Summary:  fmt.Sprintf("Invalid %s", name),
-				Detail:   err.Error(),
-			})
-		}
-	}
-}
-
-// CheckPositiveDuration validates that a string is a valid, strictly positive duration.
-func CheckPositiveDuration(diags *hcl.Diagnostics, val string, name string) {
-	if val == "" {
-		return
-	}
-	d, err := time.ParseDuration(val)
-	if err == nil && d <= 0 {
-		err = fmt.Errorf("must be greater than zero")
-	}
-	if err != nil {
-		*diags = append(*diags, &hcl.Diagnostic{
-			Severity: hcl.DiagError,
-			Summary:  fmt.Sprintf("Invalid %s", name),
-			Detail:   err.Error(),
-		})
-	}
-}
-
-// CheckByteSize validates a non-negative byte size configuration value (number or string with suffix).
-func CheckByteSize(diags *hcl.Diagnostics, v cty.Value, name string) {
-	if v.IsNull() || !v.IsKnown() {
-		return
-	}
-
-	size, err := util.FromCtyByteSize(v)
-	if err == nil && size < 0 {
-		err = fmt.Errorf("must be greater than or equal to zero")
-	}
-	if err != nil {
-		*diags = append(*diags, &hcl.Diagnostic{
-			Severity: hcl.DiagError,
-			Summary:  fmt.Sprintf("Invalid %s", name),
-			Detail:   err.Error(),
-		})
-	}
 }

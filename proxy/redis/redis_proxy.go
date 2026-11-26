@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"io"
 	"mlb/backend"
-	"mlb/config"
+	"mlb/config/validation"
 	"mlb/metrics"
 	"mlb/misc"
 	"mlb/module"
@@ -107,35 +107,32 @@ func validateRedisProxyConfig(tc *module.Config) hcl.Diagnostics {
 	configBody := &RedisProxyConfig{}
 	diags := gohcl.DecodeBody(tc.Config, tc.Ctx, configBody)
 
-	config.CheckDuration(&diags, configBody.ConnectTimeout, "connect_timeout")
-	config.CheckDuration(&diags, configBody.CloseTimeout, "close_timeout")
-	config.CheckDuration(&diags, configBody.BackendWaitTimeout, "backend_wait_timeout")
-	config.CheckDuration(&diags, configBody.BackendTCPKeepAlive, "backend_tcp_keepalive")
-	config.CheckDuration(&diags, configBody.IdleTimeout, "idle_timeout")
-	config.CheckDuration(&diags, configBody.IdleCleanupPeriod, "idle_cleanup_period")
-	config.CheckDuration(&diags, configBody.HealthcheckTimeout, "healthcheck_timeout")
-	config.CheckDuration(&diags, configBody.ResetTimeout, "reset_timeout")
-	config.CheckByteSize(&diags, configBody.BufferSize, "buffer_size")
-	config.CheckByteSize(&diags, configBody.MaxReusedBufferSize, "max_reused_buffer_size")
-	config.CheckByteSize(&diags, configBody.MaxMessageSize, "max_message_size")
-	if size, err := util.FromCtyByteSize(configBody.MaxMessageSize); err == nil && size == 0 && !configBody.MaxMessageSize.IsNull() {
-		diags = append(diags, &hcl.Diagnostic{
-			Severity: hcl.DiagError,
-			Summary:  "Invalid max_message_size",
-			Detail:   "max_message_size must be greater than zero",
-		})
+	validation.CheckRequiredString(&diags, configBody.Source, "source")
+	for _, address := range configBody.Addresses {
+		validation.CheckAddress(&diags, address, "addresses", true)
 	}
+	validation.CheckPositiveInteger(&diags, configBody.Preconnect, "preconnect")
+	validation.CheckDuration(&diags, configBody.ConnectTimeout, "connect_timeout")
+	validation.CheckDuration(&diags, configBody.CloseTimeout, "close_timeout")
+	validation.CheckDuration(&diags, configBody.BackendWaitTimeout, "backend_wait_timeout")
+	validation.CheckDuration(&diags, configBody.BackendTCPKeepAlive, "backend_tcp_keepalive")
+	validation.CheckDuration(&diags, configBody.IdleTimeout, "idle_timeout")
+	validation.CheckPositiveDuration(&diags, configBody.IdleCleanupPeriod, "idle_cleanup_period")
+	validation.CheckPositiveDuration(&diags, configBody.HealthcheckTimeout, "healthcheck_timeout")
+	validation.CheckPositiveDuration(&diags, configBody.ResetTimeout, "reset_timeout")
+	validation.CheckByteSize(&diags, configBody.BufferSize, "buffer_size")
+	validation.CheckByteSize(&diags, configBody.MaxMessageSize, "max_message_size", 1)
 
 	bs, _ := util.FromCtyByteSize(configBody.BufferSize)
 	mbs, _ := util.FromCtyByteSize(configBody.MaxReusedBufferSize)
-
-	if mbs != 0 && bs != 0 && mbs < bs {
-		diags = append(diags, &hcl.Diagnostic{
-			Severity: hcl.DiagError,
-			Summary:  "Invalid max_reused_buffer_size",
-			Detail:   "max_reused_buffer_size must be greater than or equal to buffer_size",
-		})
+	minReused := 0
+	if mbs != 0 {
+		minReused = bs
+		if bs == 0 {
+			minReused = DefaultBufferSize
+		}
 	}
+	validation.CheckByteSize(&diags, configBody.MaxReusedBufferSize, "max_reused_buffer_size", minReused)
 
 	return diags
 }
