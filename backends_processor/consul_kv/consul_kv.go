@@ -48,6 +48,7 @@ type ConsulKV struct {
 	initialWatchers map[string]bool
 	initialChecked  map[string]bool
 	upstreamReady   bool
+	httpClient      *http.Client
 }
 
 // ConsulKVConfig defines the HCL configuration for the Consul KV processor.
@@ -130,6 +131,7 @@ func newConsulKV(tc *module.Config, wg *sync.WaitGroup, ctx context.Context) (an
 		watchers:        make(map[string]map[string]*consulKVWatcher),
 		initialWatchers: make(map[string]bool),
 		initialChecked:  make(map[string]bool),
+		httpClient:      misc.NewConsulHTTPClient(),
 	}
 
 	var err error
@@ -162,6 +164,7 @@ func newConsulKV(tc *module.Config, wg *sync.WaitGroup, ctx context.Context) (an
 		defer c.log.Info().Msg("Consul KV watcher stopped")
 		defer c.cancel()
 		defer close(c.updChanStop)
+		defer c.httpClient.CloseIdleConnections()
 
 		watcherChan := make(chan *consulKVWatcherMessage)
 
@@ -255,7 +258,7 @@ func newConsulKV(tc *module.Config, wg *sync.WaitGroup, ctx context.Context) (an
 							if !c.upstreamReady && upd.Kind == backend.UpdBackendAdded {
 								c.initialWatchers[upd.Address+":"+v.ID] = true
 							}
-							w := newConsulKVWatcher(c.backends.Get(upd.Address), v.ID, c.url, c.token, consulKey, c.defaultPeriod, c.maxPeriod, c.backoffFactor, c.timeout, watcherChan, c.ctx, c.log)
+							w := newConsulKVWatcher(c.backends.Get(upd.Address), v.ID, c.url, c.token, consulKey, c.defaultPeriod, c.maxPeriod, c.backoffFactor, c.timeout, watcherChan, c.ctx, c.log, c.httpClient)
 							watchersForAddr[v.ID] = w
 						}
 					}
@@ -358,19 +361,20 @@ type consulKVWatcherMessage struct {
 
 // consulKVWatcher polls a specific key in Consul for a backend and value ID.
 type consulKVWatcher struct {
-	backend *backend.Backend
-	id      string
-	url     string
-	token   string
-	key     string
-	timeout time.Duration
-	channel chan *consulKVWatcherMessage
-	ctx     context.Context
-	cancel  context.CancelFunc
-	ticker  *misc.ExponentialBackoffTicker
-	log     zerolog.Logger
-	index   string
-	done    chan struct{}
+	backend    *backend.Backend
+	id         string
+	url        string
+	token      string
+	key        string
+	timeout    time.Duration
+	channel    chan *consulKVWatcherMessage
+	ctx        context.Context
+	cancel     context.CancelFunc
+	ticker     *misc.ExponentialBackoffTicker
+	httpClient *http.Client
+	log        zerolog.Logger
+	index      string
+	done       chan struct{}
 }
 
 // consulKVValue represents the structure of a Consul KV response.
@@ -380,17 +384,22 @@ type consulKVValue struct {
 }
 
 // newConsulKVWatcher creates and starts a new consulKVWatcher.
-func newConsulKVWatcher(backend *backend.Backend, id string, url string, token string, key string, defaultPeriod time.Duration, maxPeriod time.Duration, backoffFactor float64, timeout time.Duration, channel chan *consulKVWatcherMessage, ctx context.Context, log zerolog.Logger) *consulKVWatcher {
+func newConsulKVWatcher(backend *backend.Backend, id string, url string, token string, key string, defaultPeriod time.Duration, maxPeriod time.Duration, backoffFactor float64, timeout time.Duration, channel chan *consulKVWatcherMessage, ctx context.Context, log zerolog.Logger, httpClient ...*http.Client) *consulKVWatcher {
+	var client *http.Client
+	if len(httpClient) > 0 {
+		client = httpClient[0]
+	}
 	w := &consulKVWatcher{
-		backend: backend,
-		id:      id,
-		url:     url,
-		token:   token,
-		key:     key,
-		timeout: timeout,
-		channel: channel,
-		log:     log.With().Str("backend", backend.Address).Str("key", key).Logger(),
-		done:    make(chan struct{}),
+		backend:    backend,
+		id:         id,
+		url:        url,
+		token:      token,
+		key:        key,
+		timeout:    timeout,
+		channel:    channel,
+		httpClient: client,
+		log:        log.With().Str("backend", backend.Address).Str("key", key).Logger(),
+		done:       make(chan struct{}),
 	}
 
 	w.ctx, w.cancel = context.WithCancel(ctx)
@@ -485,7 +494,11 @@ func (w *consulKVWatcher) fetch() (retValue cty.Value, retError error) {
 		rq.Header.Set("X-Consul-Token", w.token)
 	}
 
-	resp, err := http.DefaultClient.Do(rq)
+	client := w.httpClient
+	if client == nil {
+		client = http.DefaultClient
+	}
+	resp, err := client.Do(rq)
 	if err != nil {
 		return cty.UnknownVal(cty.String), err
 	}

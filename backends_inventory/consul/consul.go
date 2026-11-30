@@ -49,18 +49,19 @@ type consulServicesSlice []consulService
 
 // BackendsInventoryConsul implements a Consul-based backend discovery.
 type BackendsInventoryConsul struct {
-	id       string
-	url      string
-	service  string
-	token    string
-	passing  bool
-	index    string
-	timeout  time.Duration
-	ticker   *misc.ExponentialBackoffTicker
-	ctx      context.Context
-	cancel   context.CancelFunc
-	backends *backend.Registry
-	log      zerolog.Logger
+	id         string
+	url        string
+	service    string
+	token      string
+	passing    bool
+	index      string
+	timeout    time.Duration
+	ticker     *misc.ExponentialBackoffTicker
+	httpClient *http.Client
+	ctx        context.Context
+	cancel     context.CancelFunc
+	backends   *backend.Registry
+	log        zerolog.Logger
 }
 
 // ConsulBackendsInventoryConfig defines the HCL configuration for Consul discovery.
@@ -119,13 +120,14 @@ func newConsulBackendsInventory(tc *module.Config, wg *sync.WaitGroup, ctx conte
 	config := parseConsulBackendsInventoryConfig(tc)
 
 	c := &BackendsInventoryConsul{
-		id:       config.ID,
-		url:      config.URL,
-		service:  config.Service,
-		token:    config.Token,
-		passing:  config.PassingOnly,
-		log:      log.With().Str("id", config.ID).Logger(),
-		backends: backend.NewRegistry(log.With().Str("id", config.ID).Logger(), config.LogBackendUpdates),
+		id:         config.ID,
+		url:        config.URL,
+		service:    config.Service,
+		token:      config.Token,
+		passing:    config.PassingOnly,
+		httpClient: misc.NewConsulHTTPClient(),
+		log:        log.With().Str("id", config.ID).Logger(),
+		backends:   backend.NewRegistry(log.With().Str("id", config.ID).Logger(), config.LogBackendUpdates),
 	}
 
 	var err error
@@ -157,6 +159,7 @@ func newConsulBackendsInventory(tc *module.Config, wg *sync.WaitGroup, ctx conte
 		defer c.log.Info().Str("url", c.url).Msg("Consul polling stopped")
 		defer c.cancel()
 		defer c.ticker.Stop()
+		defer c.httpClient.CloseIdleConnections()
 
 		var old consulServicesSlice
 
@@ -267,7 +270,11 @@ func (c *BackendsInventoryConsul) fetch() (retServices consulServicesSlice, retE
 		rq.Header.Set("X-Consul-Token", c.token)
 	}
 
-	resp, err := http.DefaultClient.Do(rq)
+	client := c.httpClient
+	if client == nil {
+		client = http.DefaultClient
+	}
+	resp, err := client.Do(rq)
 	if err != nil {
 		return nil, err
 	}
