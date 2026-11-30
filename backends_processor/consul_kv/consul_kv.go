@@ -494,6 +494,9 @@ func (w *consulKVWatcher) fetch() (retValue cty.Value, retError error) {
 	w.log.Debug().Int("status", resp.StatusCode).Msg("Key value fetched")
 
 	if resp.StatusCode == 404 {
+		if idx := resp.Header.Get("X-Consul-Index"); idx != "" {
+			w.index = idx
+		}
 		return cty.NullVal(cty.String), nil
 	} else if resp.StatusCode != 200 {
 		return cty.UnknownVal(cty.String), fmt.Errorf("unexpected status code %s", resp.Status)

@@ -1217,5 +1217,35 @@ type updateFuncSubscriber func(backend.BackendUpdate)
 
 func (f updateFuncSubscriber) ReceiveUpdate(u backend.BackendUpdate) { f(u) }
 
+func TestConsulKV_404UpdatesConsulIndex(t *testing.T) {
+	var seenIndices []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenIndices = append(seenIndices, r.URL.Query().Get("index"))
+		w.Header().Set("X-Consul-Index", "42")
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer ts.Close()
+
+	w := &consulKVWatcher{url: ts.URL, key: "missing", timeout: time.Second, ctx: context.Background()}
+
+	val, err := w.fetch()
+	if err != nil {
+		t.Fatalf("unexpected error on first 404 fetch: %v", err)
+	}
+	if !val.IsNull() {
+		t.Fatalf("expected null value on 404, got %v", val)
+	}
+
+	_, err = w.fetch()
+	if err != nil {
+		t.Fatalf("unexpected error on second 404 fetch: %v", err)
+	}
+
+	if len(seenIndices) != 2 || seenIndices[0] != "" || seenIndices[1] != "42" {
+		t.Fatalf("expected indices [\"\" \"42\"], got %q", seenIndices)
+	}
+}
+
+
 
 
