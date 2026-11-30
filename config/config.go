@@ -101,7 +101,17 @@ func LoadConfig(path string) (*Config, hcl.Diagnostics) {
 			if _, ok := modules[block.Type][block.Labels[0]]; !ok {
 				modules[block.Type][block.Labels[0]] = make(map[string]string)
 			}
-			modules[block.Type][block.Labels[0]][block.Labels[1]] = fmt.Sprintf("%s.%s.%s", block.Type, block.Labels[0], block.Labels[1])
+			fullID := fmt.Sprintf("%s.%s.%s", block.Type, block.Labels[0], block.Labels[1])
+			if _, exists := modules[block.Type][block.Labels[0]][block.Labels[1]]; exists {
+				diags = append(diags, &hcl.Diagnostic{
+					Severity: hcl.DiagError,
+					Summary:  "Duplicate module ID",
+					Detail:   fmt.Sprintf("Module %q is already defined.", fullID),
+					Subject:  &block.DefRange,
+				})
+				continue
+			}
+			modules[block.Type][block.Labels[0]][block.Labels[1]] = fullID
 		}
 	}
 	modulesCty := map[string]cty.Value{}

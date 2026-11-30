@@ -23,6 +23,7 @@ import (
 	"mlb/testutil"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/hcl/v2"
@@ -375,3 +376,27 @@ func TestCheckDuration(t *testing.T) {
 		t.Error("Expected error for invalid duration '10'")
 	}
 }
+
+func TestLoadConfigDuplicateModuleID(t *testing.T) {
+	dupConfig := `
+backends_inventory "static" "inv1" {
+	hosts = ["127.0.0.1:8080"]
+}
+backends_inventory "static" "inv1" {
+	hosts = ["127.0.0.1:8081"]
+}
+`
+	filePath := filepath.Join(t.TempDir(), "dup.hcl")
+	if err := os.WriteFile(filePath, []byte(dupConfig), 0644); err != nil {
+		t.Fatalf("Failed to write test config: %v", err)
+	}
+
+	_, diags := config.LoadConfig(filePath)
+	if !diags.HasErrors() {
+		t.Fatal("Expected diagnostic error for duplicate module ID, got none")
+	}
+	if !strings.Contains(diags.Error(), "Duplicate module ID") {
+		t.Fatalf("Expected Duplicate module ID error, got: %s", diags.Error())
+	}
+}
+
