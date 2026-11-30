@@ -1132,3 +1132,90 @@ backends_processor "consul_kv" "test_ready_remove" {
 	}
 }
 
+func TestConsulKV_NoGhostUpdateAfterRemoval(t *testing.T) {
+	inFlight := make(chan struct{}, 1)
+	release := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case inFlight <- struct{}{}:
+		default:
+		}
+		<-release
+		w.Header().Set("X-Consul-Index", "2")
+		val := base64.StdEncoding.EncodeToString([]byte("42"))
+		_ = json.NewEncoder(w).Encode([]consulKVValue{{Key: "k", Value: val}})
+	}))
+	defer ts.Close()
+
+	src := `
+backends_processor "consul_kv" "test_no_ghost" {
+	source = "foo"
+	url    = "` + ts.URL + `"
+	value "weight" {
+		consul_key = "k"
+		default    = "1"
+	}
+}
+`
+	block := testutil.ParseHCL(t, src)
+	cfg, diags := module.DecodeConfigBlock(block, nil, "backends_processor")
+	if diags.HasErrors() {
+		t.Fatalf("unexpected decode error: %v", diags)
+	}
+
+	var wg sync.WaitGroup
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		wg.Wait()
+	}()
+
+	mod, err := module.New(cfg, &wg, ctx, "backends_processor")
+	if err != nil {
+		t.Fatalf("failed to create module: %v", err)
+	}
+	ckv := mod.(*ConsulKV)
+
+	dp := &testutil.DummyProvider{ID: "foo", Backends: backend.NewRegistry(zerolog.Nop(), false)}
+	reg := make(module.ModulesRegistry)
+	reg.AddModule("foo", dp)
+	_ = ckv.Bind(reg)
+
+	var removedSeen atomic.Bool
+	var ghostSeen atomic.Bool
+	ckv.ProvideUpdates(updateFuncSubscriber(func(u backend.BackendUpdate) {
+		if u.Kind == backend.UpdBackendRemoved {
+			removedSeen.Store(true)
+		} else if removedSeen.Load() && u.Kind == backend.UpdBackendModified {
+			ghostSeen.Store(true)
+		}
+	}))
+
+	b := backend.NewBackend("127.0.0.1:8081", nil)
+	dp.SendUpdate(backend.BackendUpdate{Kind: backend.UpdBackendAdded, Address: b.Address, Backend: b})
+
+	select {
+	case <-inFlight:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for watcher request")
+	}
+
+	// Remove backend and simultaneously release the in-flight HTTP response
+	dp.SendUpdate(backend.BackendUpdate{Kind: backend.UpdBackendRemoved, Address: b.Address})
+	close(release)
+
+	testutil.Eventually(t, func() bool {
+		return removedSeen.Load()
+	}, 2*time.Second, 10*time.Millisecond)
+
+	testutil.Consistently(t, func() bool {
+		return !ghostSeen.Load()
+	}, 150*time.Millisecond, 10*time.Millisecond)
+}
+
+type updateFuncSubscriber func(backend.BackendUpdate)
+
+func (f updateFuncSubscriber) ReceiveUpdate(u backend.BackendUpdate) { f(u) }
+
+
+

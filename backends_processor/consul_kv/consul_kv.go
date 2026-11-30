@@ -184,6 +184,10 @@ func newConsulKV(tc *module.Config, wg *sync.WaitGroup, ctx context.Context) (an
 		for {
 			select {
 			case msg := <-watcherChan:
+				watchersForAddr, ok := c.watchers[msg.backend.Address]
+				if !ok || watchersForAddr[msg.id] != msg.watcher || c.backends.Get(msg.backend.Address) != msg.backend {
+					continue
+				}
 				// Update metadata
 				value := msg.value
 				if value.IsNull() {
@@ -346,6 +350,7 @@ func (c *ConsulKV) Bind(modules module.ModulesRegistry) error {
 
 // consulKVWatcherMessage is used to communicate value changes from a watcher to the main loop.
 type consulKVWatcherMessage struct {
+	watcher *consulKVWatcher
 	backend *backend.Backend
 	id      string
 	value   cty.Value
@@ -427,6 +432,7 @@ func newConsulKVWatcher(backend *backend.Backend, id string, url string, token s
 
 					select {
 					case w.channel <- &consulKVWatcherMessage{
+						watcher: w,
 						backend: w.backend,
 						id:      w.id,
 						value:   value,

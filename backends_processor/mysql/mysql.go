@@ -261,6 +261,9 @@ func newMySQLChecker(tc *module.Config, wg *sync.WaitGroup, ctx context.Context)
 		for {
 			select {
 			case b := <-statusChan: // Backend status changed
+				if check, ok := c.checks[b.Address]; !ok || check.backend != b {
+					continue
+				}
 				// Mark this backend as having its first check completed
 				c.initialChecked[b.Address] = true
 				c.backends.Publish(backend.BackendUpdate{

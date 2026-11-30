@@ -217,6 +217,9 @@ func newRedisChecker(tc *module.Config, wg *sync.WaitGroup, ctx context.Context)
 		for {
 			select {
 			case b := <-statusChan:
+				if check, ok := c.checks[b.Address]; !ok || check.backend != b {
+					continue
+				}
 				// Mark this backend as having its first check completed
 				c.initialChecked[b.Address] = true
 				c.backends.Publish(backend.BackendUpdate{
@@ -536,6 +539,9 @@ func (c *RedisCheck) fetchStatus() (retStatus cty.Value, retRole cty.Value, retR
 // updateStatus executes a single health check and updates the backend's metadata.
 func (c *RedisCheck) updateStatus() {
 	newStatus, newRole, newReadonly, newSlaves, newMasterLinkStatus, newMasterSyncInProgress, err := c.fetchStatus()
+	if c.ctx != nil && c.ctx.Err() != nil {
+		return
+	}
 
 	if err != nil {
 		log.Error().Str("address", c.backend.Address).Err(err).Msg("Error while fetching status from Redis backend")
