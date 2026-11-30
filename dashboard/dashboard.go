@@ -71,10 +71,9 @@ func RegisterHandlers(mux *http.ServeMux, ml module.ModulesRegistry, conf *confi
 		}
 	})
 
-	// Topology
-	mux.HandleFunc("/topology", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Add("Content-Type", "application/json")
-		var nodes []TopologyNode
+	// Precompute immutable topology payload once at registration time
+	var topologyNodes []TopologyNode
+	if conf != nil {
 		allModules := [][]*module.Config{
 			conf.BackendsInventoryList,
 			conf.BackendsProcessorList,
@@ -111,11 +110,20 @@ func RegisterHandlers(mux *http.ServeMux, ml module.ModulesRegistry, conf *confi
 
 				node.Source = so.Source
 				node.Sources = so.Sources
-				nodes = append(nodes, node)
+				topologyNodes = append(topologyNodes, node)
 			}
 		}
+	}
+	topologyJSON, topologyErr := json.Marshal(topologyNodes)
 
-		if err := json.NewEncoder(w).Encode(nodes); err != nil {
+	// Topology
+	mux.HandleFunc("/topology", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Content-Type", "application/json")
+		if topologyErr != nil {
+			http.Error(w, "serialization error", http.StatusInternalServerError)
+			return
+		}
+		if _, err := w.Write(topologyJSON); err != nil {
 			log.Warn().Err(err).Msg("Failed to write /topology response")
 		}
 	})
