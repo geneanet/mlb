@@ -230,6 +230,8 @@ func newConsulBackendsInventory(tc *module.Config, wg *sync.WaitGroup, ctx conte
 	return c, nil
 }
 
+// ProvideUpdates immediately sends the current inventory to s, then subscribes
+// it to subsequent Consul backend changes.
 func (c *BackendsInventoryConsul) ProvideUpdates(s backend.BackendUpdateSubscriber) {
 	c.backends.ProvideUpdates(s)
 }
@@ -304,6 +306,7 @@ func (c *BackendsInventoryConsul) fetch() (retServices consulServicesSlice, retE
 
 var _ backend.BackendListProvider = (*BackendsInventoryConsul)(nil)
 
+// GetBackendList returns the current Consul-discovered backend inventory.
 func (c *BackendsInventoryConsul) GetBackendList() []*backend.Backend {
 	return c.backends.GetList()
 }

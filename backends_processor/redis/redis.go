@@ -134,7 +134,7 @@ func parseRedisCheckerConfig(tc *module.Config) *RedisCheckerConfig {
 	return config
 }
 
-// New creates a new instance of the RedisChecker module.
+// newRedisChecker creates and starts a RedisChecker module instance.
 func newRedisChecker(tc *module.Config, wg *sync.WaitGroup, ctx context.Context) (any, error) {
 	config := parseRedisCheckerConfig(tc)
 
@@ -323,6 +323,7 @@ func (c *RedisChecker) ReceiveUpdate(upd backend.BackendUpdate) {
 	}
 }
 
+// GetBackendList returns the monitored backends with their Redis health metadata.
 func (c *RedisChecker) GetBackendList() []*backend.Backend {
 	return c.backends.GetList()
 }

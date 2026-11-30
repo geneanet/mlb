@@ -349,7 +349,9 @@ type BackendUpdateSubscriber interface {
 	ReceiveUpdate(BackendUpdate)
 }
 
-// BackendProvider is the interface for components that can provide a single backend.
+// BackendProvider selects one backend for a client connection.
+// When a backend is returned, the caller must invoke the release function
+// exactly once after it stops using that backend.
 type BackendProvider interface {
 	GetBackend(wait bool) (*Backend, func())
 }

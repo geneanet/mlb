@@ -42,6 +42,8 @@ func init() {
 	module.RegisterFactory("backends_processor", "mysql", newMySQLChecker, validateMySQLCheckerConfig)
 }
 
+// MySQLChecker manages one MySQLCheck for each backend received from its source.
+// It merges inventory metadata with health-check results and republishes changes.
 type MySQLChecker struct {
 	id                 string
 	checks             map[string]*MySQLCheck

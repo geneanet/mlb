@@ -499,6 +499,9 @@ func (p *ProxyTCP) handleConnection(connFront net.Conn, feMetrics *Metrics) {
 	<-doneBackFront
 }
 
+// Bind resolves the configured backend providers and starts the listeners once
+// all providers are ready. It must run after every configured module is in the
+// registry.
 func (p *ProxyTCP) Bind(modules module.ModulesRegistry) error {
 	var sources []any
 	for _, source := range p.sources {
