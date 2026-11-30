@@ -1051,3 +1051,84 @@ func TestConsulKV_FetchTimeout(t *testing.T) {
 		t.Errorf("expected wait=87ms, got %q", got)
 	}
 }
+
+func TestConsulKV_ReadyAfterRemovingUncheckedBackend(t *testing.T) {
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer func() {
+		close(release)
+		ts.Close()
+	}()
+
+	src := `
+backends_processor "consul_kv" "test_ready_remove" {
+	source  = "foo"
+	url     = "` + ts.URL + `"
+	timeout = "5s"
+	value "weight" {
+		consul_key = "services/${backend.address}"
+		default    = "1"
+	}
+}
+`
+	block := testutil.ParseHCL(t, src)
+	cfg, diags := module.DecodeConfigBlock(block, nil, "backends_processor")
+	if diags.HasErrors() {
+		t.Fatalf("unexpected decode error: %v", diags)
+	}
+
+	var wg sync.WaitGroup
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		wg.Wait()
+	}()
+
+	mod, err := module.New(cfg, &wg, ctx, "backends_processor")
+	if err != nil {
+		t.Fatalf("failed to create module: %v", err)
+	}
+	ckv := mod.(*ConsulKV)
+
+	dp := &testutil.DummyProvider{ID: "foo", Backends: backend.NewRegistry(zerolog.Nop(), false)}
+	reg := make(module.ModulesRegistry)
+	reg.AddModule("foo", dp)
+	if err := ckv.Bind(reg); err != nil {
+		t.Fatalf("Bind failed: %v", err)
+	}
+
+	b := backend.NewBackend("127.0.0.1:8080", nil)
+	dp.SendUpdate(backend.BackendUpdate{Kind: backend.UpdBackendAdded, Address: b.Address, Backend: b})
+	dp.SendUpdate(backend.BackendUpdate{Kind: backend.UpdReady})
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Consul KV watcher request")
+	}
+
+	select {
+	case <-ckv.Ready():
+		t.Fatal("expected ConsulKV not to be ready before initial watcher completes")
+	default:
+	}
+
+	dp.SendUpdate(backend.BackendUpdate{Kind: backend.UpdBackendRemoved, Address: b.Address})
+
+	select {
+	case <-ckv.Ready():
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected ConsulKV to become ready after removing unchecked initial backend")
+	}
+}
+

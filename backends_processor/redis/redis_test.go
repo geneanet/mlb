@@ -523,3 +523,91 @@ func TestRedisCheck_UpdateStatus(t *testing.T) {
 		}
 	})
 }
+
+func TestRedisReadyAfterRemovingUncheckedBackend(t *testing.T) {
+	// Start a TCP listener that accepts connections and never replies,
+	// so the initial health check stays pending until the backend is removed.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to listen: %v", err)
+	}
+	defer ln.Close()
+
+	accepted := make(chan struct{}, 1)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			select {
+			case accepted <- struct{}{}:
+			default:
+			}
+			defer conn.Close()
+		}
+	}()
+
+	hclSrc := `
+backends_processor "redis" "test" {
+	source          = "dummy"
+	period          = "10s"
+	max_period      = "10s"
+	connect_timeout = "5s"
+	read_timeout    = "5s"
+	write_timeout   = "5s"
+}
+`
+	block := testutil.ParseHCL(t, hclSrc)
+	cfg, diags := module.DecodeConfigBlock(block, nil, "backends_processor")
+	if diags.HasErrors() {
+		t.Fatalf("unexpected decode error: %v", diags)
+	}
+
+	var wg sync.WaitGroup
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		wg.Wait()
+	}()
+
+	mod, err := module.New(cfg, &wg, ctx, "backends_processor")
+	if err != nil {
+		t.Fatalf("failed to create module: %v", err)
+	}
+	rc := mod.(*RedisChecker)
+
+	dp := &testutil.DummyProvider{ID: "dummy", Backends: backend.NewRegistry(zerolog.Nop(), false)}
+	reg := make(module.ModulesRegistry)
+	reg.AddModule("dummy", dp)
+	if err := rc.Bind(reg); err != nil {
+		t.Fatalf("Bind failed: %v", err)
+	}
+
+	b := backend.NewBackend(ln.Addr().String(), nil)
+	dp.SendUpdate(backend.BackendUpdate{Kind: backend.UpdBackendAdded, Address: b.Address, Backend: b})
+	dp.SendUpdate(backend.BackendUpdate{Kind: backend.UpdReady})
+
+	select {
+	case <-accepted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Redis check to connect")
+	}
+
+	// Still not ready while initial check is in flight
+	select {
+	case <-rc.Ready():
+		t.Fatal("expected RedisChecker not to be ready before initial check completes")
+	default:
+	}
+
+	// Removing the pending initial backend must trigger readiness
+	dp.SendUpdate(backend.BackendUpdate{Kind: backend.UpdBackendRemoved, Address: b.Address})
+
+	select {
+	case <-rc.Ready():
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected RedisChecker to become ready after removing unchecked initial backend")
+	}
+}
+

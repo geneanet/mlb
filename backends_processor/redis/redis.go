@@ -281,6 +281,7 @@ func newRedisChecker(tc *module.Config, wg *sync.WaitGroup, ctx context.Context)
 							Address: upd.Address,
 						})
 					}
+					checkReadiness()
 				case backend.UpdReady:
 					c.upstreamReady = true
 					checkReadiness()

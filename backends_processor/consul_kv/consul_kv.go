@@ -272,6 +272,7 @@ func newConsulKV(tc *module.Config, wg *sync.WaitGroup, ctx context.Context) (an
 						Address: upd.Address,
 						Backend: c.backends.Get(upd.Address),
 					})
+					checkReadiness()
 				case backend.UpdBackendRemoved:
 					// If we actually have the backend
 					if c.backends.Has(upd.Address) {
@@ -294,6 +295,7 @@ func newConsulKV(tc *module.Config, wg *sync.WaitGroup, ctx context.Context) (an
 							Address: upd.Address,
 						})
 					}
+					checkReadiness()
 				case backend.UpdReady:
 					c.upstreamReady = true
 					checkReadiness()
