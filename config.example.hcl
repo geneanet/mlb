@@ -143,6 +143,7 @@ proxy "tcp" "mysql_main_ro" {
   addresses = [":3306"]
   // addresses = ["unix:/tmp/mysql_proxy.sock"]
   // close_timeout = "0s"
+  // half_close_timeout = "5s"
   // connect_timeout = "0s"
   // client_timeout = "0s"
   // server_timeout = "0s"

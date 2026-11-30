@@ -35,6 +35,7 @@ type ProxyTCP struct {
 	sources               []string
 	backendProviders      []backend.BackendProvider
 	closeTimeout          time.Duration
+	halfCloseTimeout      time.Duration
 	connectTimeout        time.Duration
 	clientTimeout         time.Duration
 	serverTimeout         time.Duration
@@ -73,6 +74,7 @@ type TCPProxyConfig struct {
 	ClientTimeout         string    `hcl:"client_timeout,optional"`
 	ServerTimeout         string    `hcl:"server_timeout,optional"`
 	CloseTimeout          string    `hcl:"close_timeout,optional"`
+	HalfCloseTimeout      string    `hcl:"half_close_timeout,optional"`
 	TimeoutMargin         string    `hcl:"timeout_margin,optional"`
 	BufferSize            cty.Value `hcl:"buffer_size,optional"`
 	CloseOnBackendRemoval bool      `hcl:"close_on_backend_removal,optional"`
@@ -108,6 +110,7 @@ func validateTCPProxyConfig(tc *module.Config) hcl.Diagnostics {
 	validation.CheckDuration(&diags, configBody.ClientTimeout, "client_timeout")
 	validation.CheckDuration(&diags, configBody.ServerTimeout, "server_timeout")
 	validation.CheckDuration(&diags, configBody.CloseTimeout, "close_timeout")
+	validation.CheckDuration(&diags, configBody.HalfCloseTimeout, "half_close_timeout")
 	validation.CheckDuration(&diags, configBody.TimeoutMargin, "timeout_margin")
 	validation.CheckDuration(&diags, configBody.BackendTCPKeepAlive, "backend_tcp_keepalive")
 	validation.CheckByteSize(&diags, configBody.BufferSize, "buffer_size")
@@ -142,6 +145,9 @@ func parseTCPProxyConfig(tc *module.Config) *TCPProxyConfig {
 	}
 	if config.CloseTimeout == "" {
 		config.CloseTimeout = "0s"
+	}
+	if config.HalfCloseTimeout == "" {
+		config.HalfCloseTimeout = "5s"
 	}
 	if config.BackendTCPKeepAlive == "" {
 		config.BackendTCPKeepAlive = "5s"
@@ -191,6 +197,10 @@ func newTCPProxy(tc *module.Config, wg *sync.WaitGroup, ctx context.Context) (an
 		return nil, err
 	}
 	p.closeTimeout, err = time.ParseDuration(config.CloseTimeout)
+	if err != nil {
+		return nil, err
+	}
+	p.halfCloseTimeout, err = time.ParseDuration(config.HalfCloseTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -280,9 +290,18 @@ type bufferWrapper struct {
 	buf []byte
 }
 
-func (p *ProxyTCP) pipe(input net.Conn, output net.Conn, done chan struct{}, inputTimeout time.Duration, outputTimeout time.Duration, inCounter prometheus.Counter, outCounter prometheus.Counter) {
+func closeWrite(conn net.Conn) bool {
+	if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite() == nil
+	}
+	return false
+}
+
+func (p *ProxyTCP) pipe(input net.Conn, output net.Conn, done chan struct{}, inputTimeout time.Duration, outputTimeout time.Duration, inCounter prometheus.Counter, outCounter prometheus.Counter) (halfClosed bool) {
 	// Signal completion
-	defer close(done)
+	if done != nil {
+		defer close(done)
+	}
 
 	// Recover from unexpected panics to prevent proxy crashes
 	defer func() {
@@ -308,7 +327,7 @@ func (p *ProxyTCP) pipe(input net.Conn, output net.Conn, done chan struct{}, inp
 		nbytes, readErr := input.Read(buffer)
 		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, net.ErrClosed) {
 			p.log.Error().Stringer("input", input.RemoteAddr()).Stringer("output", output.RemoteAddr()).Err(readErr).Msg("Error reading from pipe")
-			return
+			return false
 		}
 
 		if nbytes > 0 {
@@ -328,12 +347,15 @@ func (p *ProxyTCP) pipe(input net.Conn, output net.Conn, done chan struct{}, inp
 				if !errors.Is(writeErr, net.ErrClosed) {
 					p.log.Error().Stringer("input", input.RemoteAddr()).Stringer("output", output.RemoteAddr()).Err(writeErr).Msg("Error writing to pipe")
 				}
-				return
+				return false
 			}
 		}
 
 		if readErr != nil {
-			return
+			if errors.Is(readErr, io.EOF) {
+				return closeWrite(output)
+			}
+			return false
 		}
 	}
 }
@@ -477,26 +499,60 @@ func (p *ProxyTCP) handleConnection(connFront net.Conn, feMetrics *Metrics) {
 	defer p.log.Debug().Str("peer", backendAddress).Msg("Closing Backend connection")
 
 	// Pipe the connections both ways
-	doneFrontBack := make(chan struct{})
-	doneBackFront := make(chan struct{})
+	doneFrontBack := make(chan bool, 1)
+	doneBackFront := make(chan bool, 1)
 
-	go p.pipe(connFront, connBack, doneFrontBack, p.clientTimeout, p.serverTimeout, feMetrics.bytesIn, beMetrics.bytesOut)
-	go p.pipe(connBack, connFront, doneBackFront, p.serverTimeout, p.clientTimeout, beMetrics.bytesIn, feMetrics.bytesOut)
+	go func() {
+		doneFrontBack <- p.pipe(connFront, connBack, nil, p.clientTimeout, p.serverTimeout, feMetrics.bytesIn, beMetrics.bytesOut)
+	}()
+	go func() {
+		doneBackFront <- p.pipe(connBack, connFront, nil, p.serverTimeout, p.clientTimeout, beMetrics.bytesIn, feMetrics.bytesOut)
+	}()
 
-	// Wait for one pipe to end or the context to be cancelled
+	// Wait for one pipe to end or the connection to be force-closed.
+	// On a clean EOF where CloseWrite succeeded, wait for the opposite direction
+	// so TCP half-close protocols can finish sending their response.
+	var firstDone, secondDone chan bool
+	var halfClosed bool
 	select {
-	case <-doneFrontBack:
-	case <-doneBackFront:
+	case halfClosed = <-doneFrontBack:
+		firstDone, secondDone = doneFrontBack, doneBackFront
+	case halfClosed = <-doneBackFront:
+		firstDone, secondDone = doneBackFront, doneFrontBack
 	case <-done:
 	}
 
-	// Ensure both ends are closed so both pipes will exit
+	if halfClosed && secondDone != nil {
+		if p.halfCloseTimeout > 0 {
+			timer := time.NewTimer(p.halfCloseTimeout)
+			select {
+			case <-secondDone:
+				secondDone = nil
+			case <-timer.C:
+				p.log.Debug().Stringer("peer", peerAddress).Msg("Half-close timeout reached, closing connection")
+			case <-done:
+			}
+			timer.Stop()
+		} else {
+			select {
+			case <-secondDone:
+				secondDone = nil
+			case <-done:
+			}
+		}
+	}
+
+	// Ensure both ends are closed so any remaining pipe will exit
 	_ = connFront.Close()
 	_ = connBack.Close()
 
-	// Wait for pipes to finish
-	<-doneFrontBack
-	<-doneBackFront
+	// Wait for any remaining pipe to finish
+	if firstDone == nil {
+		<-doneFrontBack
+		<-doneBackFront
+	} else if secondDone != nil {
+		<-secondDone
+	}
 }
 
 // Bind resolves the configured backend providers and starts the listeners once

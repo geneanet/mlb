@@ -29,6 +29,7 @@ proxy "tcp" "my_tcp_proxy" {
 - `client_timeout` (duration string, optional): Idle timeout for the client connection. Default: `0s`.
 - `server_timeout` (duration string, optional): Idle timeout for the backend connection. Default: `0s`.
 - `close_timeout` (duration string, optional): Grace period for closing connections during shutdown. Default: `0s`.
+- `half_close_timeout` (duration string, optional): Maximum time to wait for the opposite direction to finish after a TCP half-close (`FIN`/`CloseWrite`). Set to `0s` to wait until the opposite direction ends or `client_timeout`/`server_timeout` triggers. Default: `5s`.
 - `timeout_margin` (duration string, optional): A small margin added to deadlines to prevent race conditions between client and server timeouts. Default: `1s`.
 - `buffer_size` (number or string, optional): Proxy buffer size in bytes. Supports human-readable suffixes like `kb`, `mb`, `gb` (e.g., `"16kb"`). Default: `32768`.
 - `close_on_backend_removal` (boolean, optional): If `true`, client connections are closed if the backend they are connected to is removed from the balancer. Default: `false`.

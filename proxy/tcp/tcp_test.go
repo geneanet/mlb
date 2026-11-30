@@ -227,6 +227,9 @@ func TestTCPProxyFactory_Defaults(t *testing.T) {
 	if p.closeTimeout != 0 {
 		t.Errorf("expected closeTimeout 0, got %v", p.closeTimeout)
 	}
+	if p.halfCloseTimeout != 5*time.Second {
+		t.Errorf("expected halfCloseTimeout 5s, got %v", p.halfCloseTimeout)
+	}
 	if p.timeoutMargin != 1*time.Second {
 		t.Errorf("expected timeoutMargin 1s, got %v", p.timeoutMargin)
 	}
@@ -1160,3 +1163,202 @@ func TestTCP_GoroutinesCleanupOnDisconnect(t *testing.T) {
 		t.Fatal("timeout waiting for connectionsWG to be marked done")
 	}
 }
+
+func TestTCPProxy_HalfClose(t *testing.T) {
+	// Backend reads the entire request until client FIN (EOF), then sends its response.
+	backendLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = backendLn.Close() }()
+
+	go func() {
+		for {
+			conn, err := backendLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				req, err := io.ReadAll(c)
+				if err != nil {
+					return
+				}
+				_, _ = c.Write(append([]byte("response:"), req...))
+			}(conn)
+		}
+	}()
+
+	proxyAddr, err := getFreePort()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wg := &sync.WaitGroup{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		wg.Wait()
+	}()
+
+	p := &ProxyTCP{
+		id:             "proxy.tcp.test_half_close",
+		addresses:      []string{proxyAddr},
+		log:            zerolog.Nop(),
+		bufferSize:     32768,
+		sources:        []string{"test_backend"},
+		wg:             wg,
+		ctx:            ctx,
+		cancel:         cancel,
+		connectTimeout: 5 * time.Second,
+		clientTimeout:  5 * time.Second,
+		serverTimeout:  5 * time.Second,
+		closeTimeout:   5 * time.Second,
+		timeoutMargin:  1 * time.Second,
+		bufferPool: sync.Pool{
+			New: func() any { return &bufferWrapper{buf: make([]byte, 32768)} },
+		},
+		beMetricsCache: make(map[string]*Metrics),
+		readyChan:      make(chan struct{}),
+	}
+
+	provider := &mockBackendProvider{id: "test_backend", backendAddress: backendLn.Addr().String()}
+	modules := make(module.ModulesRegistry)
+	modules.AddModule("test_backend", provider)
+	p.listener = testutil.Listener{}
+	if err := p.Bind(modules); err != nil {
+		t.Fatalf("Bind failed: %v", err)
+	}
+
+	select {
+	case <-p.Ready():
+	case <-time.After(2 * time.Second):
+		t.Fatal("proxy did not become ready")
+	}
+
+	conn, err := net.DialTimeout("tcp", proxyAddr, time.Second)
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	defer conn.Close()
+
+	tcpConn := conn.(*net.TCPConn)
+	if _, err := tcpConn.Write([]byte("hello")); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+	if err := tcpConn.CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite failed: %v", err)
+	}
+
+	if err := tcpConn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := io.ReadAll(tcpConn)
+	if err != nil {
+		t.Fatalf("read response failed: %v", err)
+	}
+	if string(resp) != "response:hello" {
+		t.Fatalf("expected %q, got %q", "response:hello", string(resp))
+	}
+}
+
+func TestTCPProxy_HalfCloseTimeout(t *testing.T) {
+	// Backend accepts and reads until EOF, then never writes back or closes.
+	backendLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = backendLn.Close() }()
+
+	releaseBackend := make(chan struct{})
+	defer close(releaseBackend)
+	go func() {
+		for {
+			conn, err := backendLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_, _ = io.ReadAll(c)
+				<-releaseBackend
+			}(conn)
+		}
+	}()
+
+	proxyAddr, err := getFreePort()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wg := &sync.WaitGroup{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		wg.Wait()
+	}()
+
+	p := &ProxyTCP{
+		id:               "proxy.tcp.test_half_close_timeout",
+		addresses:        []string{proxyAddr},
+		log:              zerolog.Nop(),
+		bufferSize:       32768,
+		sources:          []string{"test_backend"},
+		wg:               wg,
+		ctx:              ctx,
+		cancel:           cancel,
+		connectTimeout:   5 * time.Second,
+		clientTimeout:    0,
+		serverTimeout:    0,
+		closeTimeout:     5 * time.Second,
+		halfCloseTimeout: 100 * time.Millisecond,
+		timeoutMargin:    1 * time.Second,
+		bufferPool: sync.Pool{
+			New: func() any { return &bufferWrapper{buf: make([]byte, 32768)} },
+		},
+		beMetricsCache: make(map[string]*Metrics),
+		readyChan:      make(chan struct{}),
+	}
+
+	provider := &mockBackendProvider{id: "test_backend", backendAddress: backendLn.Addr().String()}
+	modules := make(module.ModulesRegistry)
+	modules.AddModule("test_backend", provider)
+	p.listener = testutil.Listener{}
+	if err := p.Bind(modules); err != nil {
+		t.Fatalf("Bind failed: %v", err)
+	}
+
+	select {
+	case <-p.Ready():
+	case <-time.After(2 * time.Second):
+		t.Fatal("proxy did not become ready")
+	}
+
+	conn, err := net.DialTimeout("tcp", proxyAddr, time.Second)
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	defer conn.Close()
+
+	tcpConn := conn.(*net.TCPConn)
+	if _, err := tcpConn.Write([]byte("hello")); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+	if err := tcpConn.CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite failed: %v", err)
+	}
+
+	if err := tcpConn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	_, err = io.ReadAll(tcpConn)
+	if err != nil {
+		t.Fatalf("expected clean close after half_close_timeout, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < 80*time.Millisecond || elapsed > 1500*time.Millisecond {
+		t.Fatalf("expected close around 100ms, took %v", elapsed)
+	}
+}
+
+
