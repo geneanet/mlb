@@ -16,6 +16,7 @@ import (
 
 	"github.com/hashicorp/hcl/v2/hclparse"
 	"github.com/prometheus/client_golang/prometheus"
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/rs/zerolog"
 	"github.com/zclconf/go-cty/cty"
 )
@@ -1190,6 +1191,45 @@ func TestRedisProxy_ShutdownUnblocksStalledBackendWrite(t *testing.T) {
 		t.Error("expected stalled backend connection to be marked failed and not returned to pool")
 	}
 }
+
+func TestRedisProxy_NoBackendIncrementsCnxErrors(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	nopLogger := zerolog.Nop()
+	p := &RedisProxy{
+		id:                "test-no-backend-err",
+		log:               nopLogger,
+		ctx:               ctx,
+		cancel:            cancel,
+		idleTimeout:       time.Minute,
+		idleCleanupPeriod: time.Minute,
+		backends:          backend.NewRegistry(nopLogger, false),
+		beMetricsCache:    make(map[string]*Metrics),
+	}
+	p.backendConnectionPool = NewRedisBackendConnectionPool(p)
+
+	cnxErrors := prometheus.NewCounter(prometheus.CounterOpts{Name: "fe_err_no_backend"})
+	feMetrics := &Metrics{
+		processed: prometheus.NewCounter(prometheus.CounterOpts{Name: "fe_proc_no_backend"}),
+		active:    prometheus.NewGauge(prometheus.GaugeOpts{Name: "fe_act_no_backend"}),
+		bytesIn:   prometheus.NewCounter(prometheus.CounterOpts{Name: "fe_bin_no_backend"}),
+		bytesOut:  prometheus.NewCounter(prometheus.CounterOpts{Name: "fe_bout_no_backend"}),
+		requests:  prometheus.NewCounter(prometheus.CounterOpts{Name: "fe_req_no_backend"}),
+		cnxErrors: cnxErrors,
+	}
+
+	frontClient, frontServer := net.Pipe()
+	defer frontClient.Close()
+
+	p.connectionsWG.Add(1)
+	p.handleConnection(frontServer, feMetrics)
+
+	if got := promtestutil.ToFloat64(cnxErrors); got != 1 {
+		t.Fatalf("expected cnxErrors to be 1, got %v", got)
+	}
+}
+
 
 
 func TestRedisProxy_GetBackendList(t *testing.T) {

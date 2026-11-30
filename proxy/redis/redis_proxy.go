@@ -549,6 +549,7 @@ func (p *RedisProxy) handleConnection(connFront net.Conn, feMetrics *Metrics) {
 	backendConnection, err := p.backendConnectionPool.Get(p.ctx)
 	if err != nil {
 		p.log.Error().Err(err).Stringer("peer", peerAddress).Msg("No backend found")
+		feMetrics.cnxErrors.Inc()
 		return
 	}
 	p.log.Debug().Stringer("peer", peerAddress).Str("backend", backendConnection.backend.Address).Msg("Using backend connection")
