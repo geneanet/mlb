@@ -1108,6 +1108,90 @@ func TestRedisProxy_DedicatedReaderPool_SizeIsolation(t *testing.T) {
 	r1Again.Release()
 }
 
+func TestRedisProxy_ShutdownUnblocksStalledBackendWrite(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	nopLogger := zerolog.Nop()
+	p := &RedisProxy{
+		id:                  "test-stalled-write",
+		log:                 nopLogger,
+		ctx:                 ctx,
+		cancel:              cancel,
+		closeTimeout:        20 * time.Millisecond,
+		idleTimeout:         time.Minute,
+		idleCleanupPeriod:   time.Minute,
+		resetTimeout:        100 * time.Millisecond,
+		bufferSize:          DefaultBufferSize,
+		maxReusedBufferSize: DefaultMaxReusedBufferSize,
+		maxMessageSize:      DefaultMaxMessageSize,
+		backends:            backend.NewRegistry(nopLogger, false),
+		beMetricsCache:      make(map[string]*Metrics),
+	}
+	p.backendConnectionPool = NewRedisBackendConnectionPool(p)
+
+	be := backend.NewBackend("stalled-backend:6379", nil)
+	p.backends.Add(be)
+
+	// net.Pipe has no internal buffer, so writing to backClient blocks until backServer reads or a write deadline fires.
+	backClient, backServer := net.Pipe()
+	defer backServer.Close()
+
+	rbcCtx, rbcCancel := context.WithCancel(context.Background())
+	rbc := &RedisBackendConnection{
+		pool:     p.backendConnectionPool,
+		backend:  be,
+		conn:     backClient,
+		ctx:      rbcCtx,
+		cancel:   rbcCancel,
+		metrics:  p.getBackendMetrics(be.Address),
+		lastUsed: time.Now(),
+	}
+	go func() {
+		<-rbc.ctx.Done()
+		_ = rbc.conn.Close()
+	}()
+	p.backendConnectionPool.Put(rbc)
+
+	frontClient, frontServer := net.Pipe()
+	defer frontClient.Close()
+
+	feMetrics := &Metrics{
+		processed: prometheus.NewCounter(prometheus.CounterOpts{Name: "fe_proc_stall"}),
+		active:    prometheus.NewGauge(prometheus.GaugeOpts{Name: "fe_act_stall"}),
+		bytesIn:   prometheus.NewCounter(prometheus.CounterOpts{Name: "fe_bin_stall"}),
+		bytesOut:  prometheus.NewCounter(prometheus.CounterOpts{Name: "fe_bout_stall"}),
+		requests:  prometheus.NewCounter(prometheus.CounterOpts{Name: "fe_req_stall"}),
+		cnxErrors: prometheus.NewCounter(prometheus.CounterOpts{Name: "fe_err_stall"}),
+	}
+
+	p.connectionsWG.Add(1)
+	handled := make(chan struct{})
+	go func() {
+		defer close(handled)
+		p.handleConnection(frontServer, feMetrics)
+	}()
+
+	// Send a command; doneFrontBack will block writing it to backClient because backServer never reads.
+	if _, err := frontClient.Write([]byte("*1\r\n$4\r\nPING\r\n")); err != nil {
+		t.Fatalf("failed to write client command: %v", err)
+	}
+
+	// Trigger proxy shutdown; handleConnection must unblock the stalled write and exit promptly.
+	cancel()
+
+	select {
+	case <-handled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handleConnection hung on stalled backend write during shutdown")
+	}
+
+	if rbc.ctx.Err() == nil {
+		t.Error("expected stalled backend connection to be marked failed and not returned to pool")
+	}
+}
+
+
 func TestRedisProxy_GetBackendList(t *testing.T) {
 	// Compile-time check that RedisProxy implements backend.BackendListProvider
 	var _ backend.BackendListProvider = (*RedisProxy)(nil)

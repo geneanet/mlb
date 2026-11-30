@@ -470,6 +470,9 @@ func (p *RedisProxy) pipe(input net.Conn, output net.Conn, done chan struct{}, s
 			writeErr = writer.Flush()
 		}
 		if writeErr != nil {
+			if output == backendConnection.conn {
+				backendConnection.fail(fmt.Errorf("error writing Redis message to backend: %w", writeErr))
+			}
 			select {
 			case <-stop:
 				// Silence write errors when we are stopping
@@ -576,17 +579,17 @@ func (p *RedisProxy) handleConnection(connFront net.Conn, feMetrics *Metrics) {
 
 	// Safely stop pipes before returning the backend connection to the pool.
 	// We close the stop channel and the frontend connection, and set a deadline
-	// on the backend connection to unblock any pending Read calls in the pipe.
+	// on the backend connection to unblock any pending Read or Write calls in the pipes.
 	close(stopPipes)
 	closeConn()
-	_ = backendConnection.conn.SetReadDeadline(time.Now())
+	_ = backendConnection.conn.SetDeadline(time.Now())
 
 	// Wait for pipes to finish
 	<-doneFrontBack
 	<-doneBackFront
 
 	// Reset deadline for future use
-	_ = backendConnection.conn.SetReadDeadline(time.Time{})
+	_ = backendConnection.conn.SetDeadline(time.Time{})
 }
 
 func (p *RedisProxy) getBackendMetrics(backendAddress string) *Metrics {
