@@ -95,6 +95,7 @@ proxy "memcache" "my_memcache_proxy" {
 - `connect_timeout` (duration string, optional): Timeout for establishing a new connection to a backend. Default: `0s`.
 - `close_timeout` (duration string, optional): Grace period for closing connections during shutdown. Default: `0s`.
 - `buffer_size` (number or string, optional): Size of the read/write buffers for network I/O. Supports human-readable suffixes like `kb`, `mb`, `gb` (e.g., `"16kb"`). Default: `16384`.
+- `max_item_size` (number or string, optional): Maximum Memcache item payload and protocol line size. Oversized or negative sizes are rejected before allocation. Default: `1mb`.
 - `client_queue_size` (number, optional): The maximum number of pipelined requests allowed per client connection. Default: `64`.
 - `backend_input_queue_size` (number, optional): Size of the internal buffer for requests waiting to be sent to a backend connection. Default: `1024`.
 - `backend_inflight_queue_size` (number, optional): Size of the internal buffer for tracking requests that are currently being processed by a backend. Default: `512`.

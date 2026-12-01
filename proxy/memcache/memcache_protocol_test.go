@@ -3,6 +3,7 @@ package memcache
 import (
 	"bytes"
 	"io"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -52,6 +53,62 @@ func TestMemcacheProtocolReader_ReadFull(t *testing.T) {
 	b, err = r.ReadFull(5)
 	if err != nil || string(b) != " here" {
 		t.Errorf("Expected ' here', got %q (err: %v)", string(b), err)
+	}
+}
+
+func TestMemcacheProtocolReader_SizeLimit(t *testing.T) {
+	t.Run("line", func(t *testing.T) {
+		r := NewMemcacheProtocolReader(strings.NewReader("toolong"), 4, 3)
+		defer r.Release()
+
+		_, err := r.ReadLine()
+		if err == nil || !strings.Contains(err.Error(), "max_item_size") {
+			t.Fatalf("expected max_item_size error, got %v", err)
+		}
+	})
+
+	t.Run("negative payload", func(t *testing.T) {
+		r := NewMemcacheProtocolReader(bytes.NewReader(nil), 4, 3)
+		defer r.Release()
+
+		_, err := r.ReadFull(-1)
+		if err == nil || !strings.Contains(err.Error(), "max_item_size") {
+			t.Fatalf("expected max_item_size error, got %v", err)
+		}
+	})
+
+	t.Run("payload boundary", func(t *testing.T) {
+		r := NewMemcacheProtocolReader(bytes.NewReader(make([]byte, 6)), 4, 3)
+		defer r.Release()
+
+		if _, err := r.ReadFull(5); err != nil {
+			t.Fatalf("maximum payload with terminator rejected: %v", err)
+		}
+		if _, err := r.ReadFull(6); err == nil || !strings.Contains(err.Error(), "max_item_size") {
+			t.Fatalf("expected oversized payload error, got %v", err)
+		}
+	})
+}
+
+func TestMemcacheParseItemSize(t *testing.T) {
+	p := &MemcacheProxy{maxItemSize: 3}
+	for _, tc := range []struct {
+		name  string
+		value string
+		valid bool
+	}{
+		{"zero", "0", true},
+		{"maximum", "3", true},
+		{"negative", "-1", false},
+		{"over maximum", "4", false},
+		{"overflow", "999999999999999999999999999999999999", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := p.parseItemSize([]byte(tc.value))
+			if (err == nil) != tc.valid {
+				t.Fatalf("parseItemSize(%q) error = %v, valid = %v", tc.value, err, tc.valid)
+			}
+		})
 	}
 }
 
@@ -157,6 +214,8 @@ func TestReadMemcacheResponseFull_MalformedHeaders(t *testing.T) {
 		{"TruncatedValue_2Fields", "VALUE key\r\ndata\r\nEND\r\n"},
 		{"TruncatedValue_1Field", "VALUE \r\ndata\r\nEND\r\n"},
 		{"TruncatedVA_1Field", "VA \r\ndata\r\n"},
+		{"NegativeValueSize", "VALUE key 0 -1\r\n\r\nEND\r\n"},
+		{"NegativeVASize", "VA -1\r\n\r\n"},
 	}
 
 	for _, tt := range malformedInputs {

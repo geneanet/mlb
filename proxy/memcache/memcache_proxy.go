@@ -39,6 +39,7 @@ type MemcacheProxyConfig struct {
 	ConnectTimeout           string    `hcl:"connect_timeout,optional"`
 	CloseTimeout             string    `hcl:"close_timeout,optional"`
 	BufferSize               cty.Value `hcl:"buffer_size,optional"`
+	MaxItemSize              cty.Value `hcl:"max_item_size,optional"`
 	ClientQueueSize          int       `hcl:"client_queue_size,optional"`
 	BackendInputQueueSize    int       `hcl:"backend_input_queue_size,optional"`
 	BackendInflightQueueSize int       `hcl:"backend_inflight_queue_size,optional"`
@@ -76,6 +77,7 @@ type MemcacheProxy struct {
 	backendConnectionPool    *MemcacheBackendConnectionPool
 
 	bufferSize               int
+	maxItemSize              int
 	clientQueueSize          int
 	backendInputQueueSize    int
 	backendInflightQueueSize int
@@ -111,6 +113,7 @@ func validateMemcacheProxyConfig(tc *module.Config) hcl.Diagnostics {
 	validation.CheckDuration(&diags, configBody.CloseTimeout, "close_timeout")
 	validation.CheckDuration(&diags, configBody.BackendTCPKeepAlive, "backend_tcp_keepalive")
 	validation.CheckByteSize(&diags, configBody.BufferSize, "buffer_size")
+	validation.CheckByteSize(&diags, configBody.MaxItemSize, "max_item_size", 1)
 	validation.CheckPositiveInteger(&diags, configBody.ClientQueueSize, "client_queue_size")
 	validation.CheckPositiveInteger(&diags, configBody.BackendInputQueueSize, "backend_input_queue_size")
 	validation.CheckPositiveInteger(&diags, configBody.BackendInflightQueueSize, "backend_inflight_queue_size")
@@ -198,6 +201,15 @@ func newMemcacheProxy(tc *module.Config, wg *sync.WaitGroup, ctx context.Context
 	p.bufferSize, _ = util.FromCtyByteSize(config.BufferSize)
 	if p.bufferSize == 0 {
 		p.bufferSize = 16384
+	}
+	p.maxItemSize, err = util.FromCtyByteSize(config.MaxItemSize)
+	if err != nil {
+		return nil, fmt.Errorf("invalid max_item_size: %w", err)
+	}
+	if config.MaxItemSize.IsNull() {
+		p.maxItemSize = DefaultMaxItemSize
+	} else if p.maxItemSize <= 0 {
+		return nil, fmt.Errorf("max_item_size must be greater than zero")
 	}
 	p.connectTimeout, err = time.ParseDuration(config.ConnectTimeout)
 	if err != nil {
@@ -574,7 +586,7 @@ func (p *MemcacheProxy) handleConnection(connFront net.Conn, feMetrics *Metrics)
 	}()
 
 	// Read queries
-	reader := NewMemcacheProtocolReader(connFront, p.bufferSize)
+	reader := NewMemcacheProtocolReader(connFront, p.bufferSize, p.maxItemSize)
 	defer reader.Release()
 
 	for {
@@ -680,7 +692,7 @@ func (p *MemcacheProxy) handleConnection(connFront net.Conn, feMetrics *Metrics)
 				continue
 			}
 			// Parse the expected data size (fields[4])
-			size, err := util.ParseSize(fields[4])
+			size, err := p.parseItemSize(fields[4])
 			if err != nil {
 				_ = query.Reply([]byte("CLIENT_ERROR bad command line format\r\n"))
 				query.Release()
@@ -725,7 +737,7 @@ func (p *MemcacheProxy) handleConnection(connFront net.Conn, feMetrics *Metrics)
 				continue
 			}
 			// Parse the expected data size (fields[2])
-			size, err := util.ParseSize(fields[2])
+			size, err := p.parseItemSize(fields[2])
 			if err != nil {
 				_ = query.Reply([]byte("CLIENT_ERROR bad command line format\r\n"))
 				query.Release()
@@ -813,6 +825,24 @@ func (p *MemcacheProxy) handleConnection(connFront net.Conn, feMetrics *Metrics)
 		}
 		p.releaseFields(fieldsPtr)
 	}
+}
+
+func (p *MemcacheProxy) parseItemSize(field []byte) (int, error) {
+	size, err := util.ParseSize(field)
+	if err != nil {
+		return 0, err
+	}
+	maxItemSize := p.maxItemSize
+	if maxItemSize <= 0 {
+		maxItemSize = DefaultMaxItemSize
+	}
+	if size < 0 {
+		return 0, fmt.Errorf("negative memcache item size")
+	}
+	if size > maxItemSize {
+		return 0, fmt.Errorf("memcache item exceeds max_item_size (%d bytes)", maxItemSize)
+	}
+	return size, nil
 }
 
 // forwardSingle routes a single command to a backend based on the key.

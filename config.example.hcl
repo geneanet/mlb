@@ -179,6 +179,7 @@ proxy "memcache" "memcache" {
   // connect_timeout = "0s"
   // close_timeout = "0s"
   // buffer_size = "16kb"
+  // max_item_size = "1mb"
   // client_queue_size = 64
   // backend_input_queue_size = 1024
   // backend_inflight_queue_size = 512

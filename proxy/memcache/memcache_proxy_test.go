@@ -31,6 +31,7 @@ func TestMemcacheProxyConfigAndInit(t *testing.T) {
 	addresses = ["127.0.0.1:0"]
 	connect_timeout = "2s"
 	close_timeout = "2s"
+	max_item_size = "2mb"
 	backend_min_connections = 5
 	backend_max_connections = 5
 	`
@@ -63,6 +64,9 @@ func TestMemcacheProxyConfigAndInit(t *testing.T) {
 	if p.connectTimeout != 2*time.Second {
 		t.Errorf("Expected 2s connect timeout, got %v", p.connectTimeout)
 	}
+	if p.maxItemSize != 2*1024*1024 {
+		t.Errorf("Expected 2mb max item size, got %d", p.maxItemSize)
+	}
 
 	// Test with defaults
 	configStrDefault := `
@@ -80,6 +84,9 @@ func TestMemcacheProxyConfigAndInit(t *testing.T) {
 	p2 := mod2.(*MemcacheProxy)
 	if p2.connectTimeout != 0 {
 		t.Errorf("Expected default 0s connect timeout, got %v", p2.connectTimeout)
+	}
+	if p2.maxItemSize != DefaultMaxItemSize {
+		t.Errorf("Expected default %d max item size, got %d", DefaultMaxItemSize, p2.maxItemSize)
 	}
 	if p2.backendMinConnections != 1 {
 		t.Errorf("Expected default 1 min pool size, got %d", p2.backendMinConnections)
@@ -148,6 +155,14 @@ func TestMemcacheConfigValidation(t *testing.T) {
 				source = "s1"
 				backend_min_connections = 5
 				backend_max_connections = 2
+			`,
+			wantErr: true,
+		},
+		{
+			name: "Invalid max item size",
+			config: `
+				source = "s1"
+				max_item_size = 0
 			`,
 			wantErr: true,
 		},

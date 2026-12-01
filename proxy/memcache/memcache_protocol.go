@@ -3,12 +3,16 @@ package memcache
 import (
 	"bufio"
 	"bytes"
+	"fmt"
 	"io"
 	"sync"
 )
 
 var protocolReaderPool sync.Pool
 var protocolWriterPool sync.Pool
+
+// DefaultMaxItemSize is Memcache's conventional maximum item size.
+const DefaultMaxItemSize = 1024 * 1024
 
 // MemcacheProtocolWriter provides a high-level writer for Memcache protocol.
 type MemcacheProtocolWriter struct {
@@ -38,12 +42,17 @@ func (pw *MemcacheProtocolWriter) Release() {
 // lines and fixed-size payloads efficiently.
 // ponytail: reusing the whole reader struct and its internal buffer via sync.Pool.
 type MemcacheProtocolReader struct {
-	br     *bufio.Reader
-	buffer []byte
+	br          *bufio.Reader
+	buffer      []byte
+	maxItemSize int
 }
 
 // NewMemcacheProtocolReader acquires a MemcacheProtocolReader from the pool or creates a new one.
-func NewMemcacheProtocolReader(r io.Reader, bufferSize int) *MemcacheProtocolReader {
+func NewMemcacheProtocolReader(r io.Reader, bufferSize int, maxItemSize ...int) *MemcacheProtocolReader {
+	maxSize := DefaultMaxItemSize
+	if len(maxItemSize) > 0 && maxItemSize[0] > 0 {
+		maxSize = maxItemSize[0]
+	}
 	var pr *MemcacheProtocolReader
 	if v := protocolReaderPool.Get(); v != nil {
 		pr = v.(*MemcacheProtocolReader)
@@ -58,6 +67,7 @@ func NewMemcacheProtocolReader(r io.Reader, bufferSize int) *MemcacheProtocolRea
 			buffer: make([]byte, 0, bufferSize),
 		}
 	}
+	pr.maxItemSize = maxSize
 	pr.buffer = pr.buffer[:0]
 	return pr
 }
@@ -80,6 +90,9 @@ func (r *MemcacheProtocolReader) ReadLine() ([]byte, error) {
 	r.buffer = r.buffer[:0]
 	for {
 		line, err := r.br.ReadSlice('\n')
+		if len(line) > r.maxItemSize-len(r.buffer) {
+			return nil, fmt.Errorf("memcache protocol line exceeds max_item_size (%d bytes)", r.maxItemSize)
+		}
 		r.buffer = append(r.buffer, line...)
 		if err != bufio.ErrBufferFull {
 			return r.buffer, err
@@ -90,6 +103,9 @@ func (r *MemcacheProtocolReader) ReadLine() ([]byte, error) {
 // ReadFull reads exactly n bytes into the internal buffer and returns a slice.
 // It handles buffer growth if necessary.
 func (r *MemcacheProtocolReader) ReadFull(n int) ([]byte, error) {
+	if n < 0 || n > r.maxItemSize && n-r.maxItemSize > 2 {
+		return nil, fmt.Errorf("memcache item exceeds max_item_size (%d bytes)", r.maxItemSize)
+	}
 	start := len(r.buffer)
 	// ponytail: grow buffer without allocations using cap
 	if cap(r.buffer)-start < n {

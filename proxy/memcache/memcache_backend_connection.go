@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"mlb/backend"
-	"mlb/util"
 	"net"
 	"sync"
 )
@@ -164,7 +163,7 @@ func NewMemcacheBackendConnection(pool *MemcacheBackendConnectionPool, backend *
 	// Read backend responses and send them to the client
 	go func() {
 		defer mbc.AbortInflightQueries()
-		reader := NewMemcacheProtocolReader(mbc.conn, mbc.pool.proxy.bufferSize)
+		reader := NewMemcacheProtocolReader(mbc.conn, mbc.pool.proxy.bufferSize, mbc.pool.proxy.maxItemSize)
 		defer reader.Release()
 
 		for {
@@ -327,7 +326,7 @@ func (p *MemcacheProxy) readMemcacheResponseFull(r *MemcacheProtocolReader, w io
 				return fmt.Errorf("malformed VALUE header: %s", string(bytes.TrimRight(line, "\r\n")))
 			}
 			// size is fields[3] in ASCII protocol
-			size, err := util.ParseSize(fields[3])
+			size, err := p.parseItemSize(fields[3])
 			if err != nil {
 				p.releaseFields(fieldsPtr)
 				return err
@@ -352,7 +351,7 @@ func (p *MemcacheProxy) readMemcacheResponseFull(r *MemcacheProtocolReader, w io
 				return fmt.Errorf("malformed VA header: %s", string(bytes.TrimRight(line, "\r\n")))
 			}
 			// size is fields[1] in Meta protocol
-			size, err := util.ParseSize(fields[1])
+			size, err := p.parseItemSize(fields[1])
 			if err != nil {
 				p.releaseFields(fieldsPtr)
 				return err
