@@ -98,6 +98,7 @@ func TestTCPProxyFactory(t *testing.T) {
 		client_timeout = "1s"
 		server_timeout = "1s"
 		close_timeout = "1s"
+		half_close_timeout = "250ms"
 		timeout_margin = "1s"
 		buffer_size = 1024
 	`
@@ -139,6 +140,9 @@ func TestTCPProxyFactory(t *testing.T) {
 	}
 	if p.bufferSize != 1024 {
 		t.Errorf("expected bufferSize 1024, got %d", p.bufferSize)
+	}
+	if p.halfCloseTimeout != 250*time.Millisecond {
+		t.Errorf("expected halfCloseTimeout 250ms, got %v", p.halfCloseTimeout)
 	}
 
 	// Ensure the buffer pool initializes correctly
@@ -1360,5 +1364,3 @@ func TestTCPProxy_HalfCloseTimeout(t *testing.T) {
 		t.Fatalf("expected close around 100ms, took %v", elapsed)
 	}
 }
-
-
