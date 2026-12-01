@@ -889,6 +889,86 @@ func (p *MemcacheProxy) forwardSingle(q MemcacheQuery, key []byte) {
 	}
 }
 
+type memcacheFanoutTarget struct {
+	address string
+	payload []byte
+}
+
+func (p *MemcacheProxy) fanOut(q MemcacheQuery, targets []memcacheFanoutTarget) ([]MemcacheResponse, int, error) {
+	pending := make(map[chan MemcacheResponse]chan struct{}, len(targets))
+	results := make(chan MemcacheResponse, len(targets))
+	var wg sync.WaitGroup
+	var firstErr error
+
+	for _, target := range targets {
+		conn := p.backendConnectionPool.Get(target.address)
+		if conn == nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("backend %s unavailable", target.address)
+			}
+			continue
+		}
+
+		respChan := make(chan MemcacheResponse, 1)
+		stopChan := make(chan struct{})
+		backendQuery := NewMemcacheQuery(target.payload, respChan, stopChan, false, false)
+		if err := conn.Query(backendQuery); err != nil {
+			close(stopChan)
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		pending[respChan] = stopChan
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case resp := <-respChan:
+				results <- resp
+			case <-stopChan:
+			case <-q.responseChanStop:
+			}
+		}()
+	}
+
+	sent := len(pending)
+	responses := make([]MemcacheResponse, 0, sent)
+	cancelled := false
+	for len(responses) < sent {
+		select {
+		case resp := <-results:
+			if stopChan := pending[resp.query.responseChan]; stopChan != nil {
+				close(stopChan)
+				delete(pending, resp.query.responseChan)
+			}
+			responses = append(responses, resp)
+		case <-q.responseChanStop:
+			cancelled = true
+		}
+		if cancelled {
+			break
+		}
+	}
+
+	for _, stopChan := range pending {
+		close(stopChan)
+	}
+	wg.Wait()
+	close(results)
+	for resp := range results {
+		responses = append(responses, resp)
+	}
+	if cancelled {
+		for i := range responses {
+			responses[i].Release()
+		}
+		return nil, sent, context.Canceled
+	}
+	return responses, sent, firstErr
+}
+
 // handleMultiGet routes a multi-get command by splitting it into multiple queries
 // sent to the appropriate backends based on their keys.
 func (p *MemcacheProxy) handleMultiGet(q MemcacheQuery, cmd string, keys [][]byte) {
@@ -906,123 +986,48 @@ func (p *MemcacheProxy) handleMultiGet(q MemcacheQuery, cmd string, keys [][]byt
 		return
 	}
 
-	type req struct {
-		respChan chan MemcacheResponse
-		stopChan chan struct{}
-	}
-
-	requests := make([]req, 0, len(groups))
-	var wg sync.WaitGroup
-	var backendErr error
-
-	resultsChan := make(chan MemcacheResponse, len(groups))
+	targets := make([]memcacheFanoutTarget, 0, len(groups))
 	for b, bKeys := range groups {
-		conn := p.backendConnectionPool.Get(b.Address)
-		if conn == nil {
-			p.log.Warn().Str("backend", b.Address).Msg("Unable to get backend connection for multi-get")
-			if backendErr == nil {
-				backendErr = fmt.Errorf("backend %s unavailable", b.Address)
-			}
-			continue
-		}
-
 		payload := []byte(cmd)
 		for _, k := range bKeys {
 			payload = append(payload, ' ')
 			payload = append(payload, k...)
 		}
 		payload = append(payload, []byte("\r\n")...)
-
-		respChan := make(chan MemcacheResponse, 1)
-		respStopChan := make(chan struct{})
-		bq := NewMemcacheQuery(payload, respChan, respStopChan, false, false)
-
-		if err := conn.Query(bq); err != nil {
-			close(respStopChan)
-			p.log.Warn().Str("backend", b.Address).Err(err).Msg("Failed to query backend for multi-get")
-			if backendErr == nil {
-				backendErr = err
-			}
-			continue
-		}
-
-		requests = append(requests, req{respChan: respChan, stopChan: respStopChan})
-
-		// ponytail: aggregate responses in parallel to avoid sequential head-of-line blocking
-		wg.Add(1)
-		go func(rc chan MemcacheResponse, sc chan struct{}) {
-			defer wg.Done()
-			select {
-			case resp := <-rc:
-				resultsChan <- resp
-			case <-sc:
-				// multi-get aborted
-			case <-q.responseChanStop:
-				// client disconnected
-			}
-		}(respChan, respStopChan)
+		targets = append(targets, memcacheFanoutTarget{address: b.Address, payload: payload})
 	}
 
-	if len(requests) == 0 {
+	responses, sent, backendErr := p.fanOut(q, targets)
+	if errors.Is(backendErr, context.Canceled) {
+		return
+	}
+	if sent == 0 {
 		p.log.Warn().Int("groups", len(groups)).Msg("All backends failed for multi-get")
 		_ = q.Reply([]byte("SERVER_ERROR backend failure\r\n"))
 		return
 	}
-
-	if len(requests) < len(groups) {
-		p.log.Warn().Int("requested_backends", len(groups)).Int("active_backends", len(requests)).Msg("Partial failure in multi-get: some backends could not be reached")
+	if sent < len(targets) {
+		p.log.Warn().Int("requested_backends", len(targets)).Int("active_backends", sent).Msg("Partial failure in multi-get: some backends could not be reached")
 	}
 
-	// ponytail: ensure all backend queries are either completed or aborted before returning.
-	// This prevents phantom responses from leaking into futureChan.
-	defer func() {
-		for i := range requests {
-			if requests[i].stopChan != nil {
-				close(requests[i].stopChan)
-			}
-		}
-		wg.Wait()
-		close(resultsChan)
-		// drain resultsChan to release buffers
-		for resp := range resultsChan {
-			resp.Release()
-		}
-	}()
-
 	var combinedResponse bytes.Buffer
-	for i := 0; i < len(requests); i++ {
-		select {
-		case resp := <-resultsChan:
-			// find and close the corresponding stopChan
-			for j := range requests {
-				if requests[j].respChan == resp.query.responseChan {
-					if requests[j].stopChan != nil {
-						close(requests[j].stopChan)
-						requests[j].stopChan = nil
-					}
-					break
+	for _, resp := range responses {
+		if resp.item != nil {
+			// ponytail: fail the whole multi-get if any backend returns an error
+			if bytes.HasPrefix(resp.item, []byte("ERROR")) || bytes.HasPrefix(resp.item, []byte("SERVER_ERROR")) || bytes.HasPrefix(resp.item, []byte("CLIENT_ERROR")) {
+				if backendErr == nil {
+					backendErr = errors.New(string(bytes.TrimRight(resp.item, "\r\n")))
+				}
+			} else if bytes.HasPrefix(resp.item, []byte("VALUE ")) || bytes.HasPrefix(resp.item, []byte("STAT ")) || bytes.HasPrefix(resp.item, []byte("ITEM ")) || bytes.HasPrefix(resp.item, []byte("VA ")) || bytes.HasPrefix(resp.item, []byte("HD ")) {
+				// Strip the END\r\n from intermediate responses to combine them properly
+				if bytes.HasSuffix(resp.item, []byte("END\r\n")) {
+					combinedResponse.Write(resp.item[:len(resp.item)-5])
+				} else {
+					combinedResponse.Write(resp.item)
 				}
 			}
-
-			if resp.item != nil {
-				// ponytail: fail the whole multi-get if any backend returns an error
-				if bytes.HasPrefix(resp.item, []byte("ERROR")) || bytes.HasPrefix(resp.item, []byte("SERVER_ERROR")) || bytes.HasPrefix(resp.item, []byte("CLIENT_ERROR")) {
-					if backendErr == nil {
-						backendErr = errors.New(string(bytes.TrimRight(resp.item, "\r\n")))
-					}
-				} else if bytes.HasPrefix(resp.item, []byte("VALUE ")) || bytes.HasPrefix(resp.item, []byte("STAT ")) || bytes.HasPrefix(resp.item, []byte("ITEM ")) || bytes.HasPrefix(resp.item, []byte("VA ")) || bytes.HasPrefix(resp.item, []byte("HD ")) {
-					// Strip the END\r\n from intermediate responses to combine them properly
-					if bytes.HasSuffix(resp.item, []byte("END\r\n")) {
-						combinedResponse.Write(resp.item[:len(resp.item)-5])
-					} else {
-						combinedResponse.Write(resp.item)
-					}
-				}
-			}
-			resp.Release() // ponytail: release only after writing to combinedResponse
-		case <-q.responseChanStop:
-			return
 		}
+		resp.Release()
 	}
 
 	if backendErr != nil {
@@ -1043,92 +1048,24 @@ func (p *MemcacheProxy) handleFlushAll(q MemcacheQuery, line []byte) {
 		return
 	}
 
-	type req struct {
-		respChan chan MemcacheResponse
-		stopChan chan struct{}
-	}
-
 	payload := bytes.Clone(line)
-	requests := make([]req, 0, len(backends))
-	var wg sync.WaitGroup
-	var hasError bool
-	var backendErr error
-
-	resultsChan := make(chan MemcacheResponse, len(backends))
+	targets := make([]memcacheFanoutTarget, 0, len(backends))
 	for _, b := range backends {
-		conn := p.backendConnectionPool.Get(b.Address)
-		if conn == nil {
-			hasError = true
-			continue
-		}
-
-		respChan := make(chan MemcacheResponse, 1)
-		respStopChan := make(chan struct{})
-		bq := NewMemcacheQuery(payload, respChan, respStopChan, false, false)
-
-		if err := conn.Query(bq); err != nil {
-			close(respStopChan)
-			hasError = true
-			if backendErr == nil {
-				backendErr = err
-			}
-			continue
-		}
-
-		requests = append(requests, req{respChan: respChan, stopChan: respStopChan})
-
-		wg.Add(1)
-		go func(rc chan MemcacheResponse, sc chan struct{}) {
-			defer wg.Done()
-			select {
-			case resp := <-rc:
-				resultsChan <- resp
-			case <-sc:
-			case <-q.responseChanStop:
-			}
-		}(respChan, respStopChan)
+		targets = append(targets, memcacheFanoutTarget{address: b.Address, payload: payload})
 	}
 
-	defer func() {
-		for i := range requests {
-			if requests[i].stopChan != nil {
-				close(requests[i].stopChan)
-			}
+	responses, sent, backendErr := p.fanOut(q, targets)
+	if errors.Is(backendErr, context.Canceled) {
+		return
+	}
+	for _, resp := range responses {
+		if resp.item != nil && (bytes.HasPrefix(resp.item, []byte("ERROR")) || bytes.HasPrefix(resp.item, []byte("SERVER_ERROR")) || bytes.HasPrefix(resp.item, []byte("CLIENT_ERROR"))) && backendErr == nil {
+			backendErr = errors.New(string(bytes.TrimRight(resp.item, "\r\n")))
 		}
-		wg.Wait()
-		close(resultsChan)
-		for resp := range resultsChan {
-			resp.Release()
-		}
-	}()
-
-	for i := 0; i < len(requests); i++ {
-		select {
-		case resp := <-resultsChan:
-			for j := range requests {
-				if requests[j].respChan == resp.query.responseChan {
-					if requests[j].stopChan != nil {
-						close(requests[j].stopChan)
-						requests[j].stopChan = nil
-					}
-					break
-				}
-			}
-
-			if resp.item != nil {
-				if bytes.HasPrefix(resp.item, []byte("ERROR")) || bytes.HasPrefix(resp.item, []byte("SERVER_ERROR")) || bytes.HasPrefix(resp.item, []byte("CLIENT_ERROR")) {
-					if backendErr == nil {
-						backendErr = errors.New(string(bytes.TrimRight(resp.item, "\r\n")))
-					}
-				}
-			}
-			resp.Release()
-		case <-q.responseChanStop:
-			return
-		}
+		resp.Release()
 	}
 
-	if len(requests) == 0 || hasError {
+	if sent != len(targets) {
 		if backendErr != nil {
 			_ = q.Reply([]byte(fmt.Sprintf("SERVER_ERROR backend failure: %v\r\n", backendErr)))
 		} else {
