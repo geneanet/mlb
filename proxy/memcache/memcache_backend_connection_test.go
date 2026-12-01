@@ -2,6 +2,7 @@ package memcache
 
 import (
 	"context"
+	"errors"
 	"mlb/backend"
 	"mlb/testutil"
 	"net"
@@ -11,6 +12,113 @@ import (
 
 	"github.com/rs/zerolog"
 )
+
+func TestMemcacheBackendConnection_ResponseTimeout(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+
+	accepted := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	go func() {
+		conn, err := l.Accept()
+		if err != nil {
+			return
+		}
+		close(accepted)
+		defer conn.Close()
+		<-release
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	proxy := &MemcacheProxy{
+		id:                       "timeout",
+		connectTimeout:           time.Second,
+		backendResponseTimeout:   50 * time.Millisecond,
+		backendInputQueueSize:    1,
+		backendInflightQueueSize: 1,
+		ctx:                      ctx,
+		log:                      zerolog.Nop(),
+		beMetricsCache:           make(map[string]*Metrics),
+	}
+	pool := NewMemcacheBackendConnectionPool(proxy)
+	conn, err := NewMemcacheBackendConnection(pool, backend.NewBackend(l.Addr().String(), nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	response := make(chan MemcacheResponse, 1)
+	q := NewMemcacheQuery([]byte("get key\r\n"), response, make(chan struct{}), false, false)
+	if err := conn.Query(q); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-accepted:
+	case <-time.After(time.Second):
+		t.Fatal("backend did not accept connection")
+	}
+	select {
+	case resp := <-response:
+		if string(resp.item) != "SERVER_ERROR backend failure\r\n" {
+			t.Fatalf("unexpected response: %q", resp.item)
+		}
+		resp.Release()
+	case <-time.After(time.Second):
+		t.Fatal("timed-out request was not aborted")
+	}
+	select {
+	case <-conn.ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("timed-out backend connection remained active")
+	}
+}
+
+func TestMemcacheBackendConnection_QueryCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	proxy := &MemcacheProxy{
+		backendResponseTimeout: time.Second,
+	}
+	conn := &MemcacheBackendConnection{
+		pool:          &MemcacheBackendConnectionPool{proxy: proxy},
+		inputChan:     make(chan MemcacheQuery, 1),
+		inputChanStop: make(chan struct{}),
+		ctx:           ctx,
+	}
+	conn.inputChan <- MemcacheQuery{}
+	stop := make(chan struct{})
+	close(stop)
+
+	err := conn.Query(NewMemcacheQuery(nil, nil, stop, true, false))
+	if err == nil {
+		t.Fatal("expected cancelled query to return an error")
+	}
+}
+
+func TestMemcacheBackendConnection_QueryTimeout(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	proxy := &MemcacheProxy{
+		backendResponseTimeout: 20 * time.Millisecond,
+	}
+	conn := &MemcacheBackendConnection{
+		pool:          &MemcacheBackendConnectionPool{proxy: proxy},
+		inputChan:     make(chan MemcacheQuery, 1),
+		inputChanStop: make(chan struct{}),
+		ctx:           ctx,
+	}
+	conn.inputChan <- MemcacheQuery{}
+
+	err := conn.Query(NewMemcacheQuery(nil, nil, make(chan struct{}), true, false))
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected deadline exceeded, got %v", err)
+	}
+}
 
 func TestMemcacheBackendConnection_QueryAndAbort(t *testing.T) {
 	b1L, _ := net.Listen("tcp", "127.0.0.1:0")

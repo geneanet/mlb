@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"sync/atomic"
+	"time"
 )
 
 var MemcacheQueryCounter atomic.Uint64
@@ -19,6 +20,7 @@ type MemcacheQuery struct {
 	responseChanStop chan struct{}
 	NoReply          bool
 	MultiLine        bool
+	deadline         time.Time
 }
 
 // NewMemcacheQuery creates a new MemcacheQuery with a unique ID.

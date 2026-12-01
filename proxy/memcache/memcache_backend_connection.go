@@ -9,7 +9,11 @@ import (
 	"mlb/backend"
 	"net"
 	"sync"
+	"time"
 )
+
+// DefaultBackendResponseTimeout is the maximum time a Memcache request may wait for a backend response.
+const DefaultBackendResponseTimeout = 5 * time.Second
 
 // MemcacheBackendConnection represents a single persistent connection to a Memcache backend.
 // It implements a multiplexed protocol where multiple queries can be sent to the backend
@@ -120,7 +124,23 @@ func NewMemcacheBackendConnection(pool *MemcacheBackendConnectionPool, backend *
 					}
 				}
 
+				var writeDeadline time.Time
 				for _, q := range batch {
+					if !q.deadline.IsZero() && !time.Now().Before(q.deadline) {
+						_ = q.Abort()
+						q.Release()
+						continue
+					}
+					if writeDeadline.IsZero() || q.deadline.Before(writeDeadline) {
+						writeDeadline = q.deadline
+					}
+					if !writeDeadline.IsZero() {
+						if err := mbc.conn.SetWriteDeadline(writeDeadline); err != nil {
+							mbc.fail(err)
+							return
+						}
+					}
+
 					// ponytail: prevent double-free by passing a copy with nil buffer to inFlight.
 					// The write loop owns and releases the buffer after writing.
 					inFlightQuery := q
@@ -183,6 +203,18 @@ func NewMemcacheBackendConnection(pool *MemcacheBackendConnectionPool, backend *
 			mbc.hasCurrentQuery = true
 			mbc.inFlightMu.Unlock()
 
+			if q.deadline.IsZero() {
+				mbc.fail(fmt.Errorf("backend request has no deadline"))
+				return
+			}
+			if remaining := time.Until(q.deadline); remaining <= 0 {
+				mbc.fail(fmt.Errorf("backend response timeout: %w", context.DeadlineExceeded))
+				return
+			} else if err := mbc.conn.SetReadDeadline(q.deadline); err != nil {
+				mbc.fail(err)
+				return
+			}
+
 			err := mbc.pool.proxy.readMemcacheResponseFull(reader, respBuffer, q)
 			if err != nil {
 				ReleaseBuffer(respBuffer)
@@ -232,11 +264,29 @@ func NewMemcacheBackendConnection(pool *MemcacheBackendConnectionPool, backend *
 
 // Query sends a query to the backend.
 func (mbc *MemcacheBackendConnection) Query(q MemcacheQuery) error {
+	timeout := mbc.pool.proxy.backendResponseTimeout
+	if timeout <= 0 {
+		timeout = DefaultBackendResponseTimeout
+	}
+	q.deadline = time.Now().Add(timeout)
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	var ctxDone <-chan struct{}
+	if mbc.ctx != nil {
+		ctxDone = mbc.ctx.Done()
+	}
 	select {
 	case mbc.inputChan <- q:
 		return nil
 	case <-mbc.inputChanStop:
 		return fmt.Errorf("backend input channel is closed")
+	case <-ctxDone:
+		return fmt.Errorf("backend connection closed: %w", mbc.ctx.Err())
+	case <-q.responseChanStop:
+		return fmt.Errorf("client response cancelled")
+	case <-timer.C:
+		return fmt.Errorf("backend request queue timeout: %w", context.DeadlineExceeded)
 	}
 }
 

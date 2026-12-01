@@ -177,6 +177,7 @@ proxy "memcache" "memcache" {
   source = backends_inventory.static.memcache_static
   addresses = [":11211"]
   // connect_timeout = "0s"
+  // backend_response_timeout = "5s"
   // close_timeout = "0s"
   // buffer_size = "16kb"
   // max_item_size = "1mb"

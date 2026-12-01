@@ -30,6 +30,7 @@ func TestMemcacheProxyConfigAndInit(t *testing.T) {
 	source = "static"
 	addresses = ["127.0.0.1:0"]
 	connect_timeout = "2s"
+	backend_response_timeout = "250ms"
 	close_timeout = "2s"
 	max_item_size = "2mb"
 	backend_min_connections = 5
@@ -64,6 +65,9 @@ func TestMemcacheProxyConfigAndInit(t *testing.T) {
 	if p.connectTimeout != 2*time.Second {
 		t.Errorf("Expected 2s connect timeout, got %v", p.connectTimeout)
 	}
+	if p.backendResponseTimeout != 250*time.Millisecond {
+		t.Errorf("Expected 250ms backend response timeout, got %v", p.backendResponseTimeout)
+	}
 	if p.maxItemSize != 2*1024*1024 {
 		t.Errorf("Expected 2mb max item size, got %d", p.maxItemSize)
 	}
@@ -84,6 +88,9 @@ func TestMemcacheProxyConfigAndInit(t *testing.T) {
 	p2 := mod2.(*MemcacheProxy)
 	if p2.connectTimeout != 0 {
 		t.Errorf("Expected default 0s connect timeout, got %v", p2.connectTimeout)
+	}
+	if p2.backendResponseTimeout != DefaultBackendResponseTimeout {
+		t.Errorf("Expected default %v backend response timeout, got %v", DefaultBackendResponseTimeout, p2.backendResponseTimeout)
 	}
 	if p2.maxItemSize != DefaultMaxItemSize {
 		t.Errorf("Expected default %d max item size, got %d", DefaultMaxItemSize, p2.maxItemSize)
@@ -163,6 +170,14 @@ func TestMemcacheConfigValidation(t *testing.T) {
 			config: `
 				source = "s1"
 				max_item_size = 0
+			`,
+			wantErr: true,
+		},
+		{
+			name: "Invalid backend response timeout",
+			config: `
+				source = "s1"
+				backend_response_timeout = "0s"
 			`,
 			wantErr: true,
 		},

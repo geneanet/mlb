@@ -37,6 +37,7 @@ type MemcacheProxyConfig struct {
 	Source                   string    `hcl:"source"`
 	Addresses                []string  `hcl:"addresses,optional"`
 	ConnectTimeout           string    `hcl:"connect_timeout,optional"`
+	BackendResponseTimeout   string    `hcl:"backend_response_timeout,optional"`
 	CloseTimeout             string    `hcl:"close_timeout,optional"`
 	BufferSize               cty.Value `hcl:"buffer_size,optional"`
 	MaxItemSize              cty.Value `hcl:"max_item_size,optional"`
@@ -61,6 +62,8 @@ type MemcacheProxy struct {
 	addresses      []string
 	closeTimeout   time.Duration
 	connectTimeout time.Duration
+	// backendResponseTimeout bounds time spent waiting for one backend response.
+	backendResponseTimeout time.Duration
 
 	connectionsWG sync.WaitGroup
 
@@ -110,6 +113,7 @@ func validateMemcacheProxyConfig(tc *module.Config) hcl.Diagnostics {
 		validation.CheckAddress(&diags, address, "addresses", true)
 	}
 	validation.CheckDuration(&diags, configBody.ConnectTimeout, "connect_timeout")
+	validation.CheckPositiveDuration(&diags, configBody.BackendResponseTimeout, "backend_response_timeout")
 	validation.CheckDuration(&diags, configBody.CloseTimeout, "close_timeout")
 	validation.CheckDuration(&diags, configBody.BackendTCPKeepAlive, "backend_tcp_keepalive")
 	validation.CheckByteSize(&diags, configBody.BufferSize, "buffer_size")
@@ -137,6 +141,9 @@ func parseMemcacheProxyConfig(tc *module.Config) *MemcacheProxyConfig {
 	}
 	if config.CloseTimeout == "" {
 		config.CloseTimeout = "0s"
+	}
+	if config.BackendResponseTimeout == "" {
+		config.BackendResponseTimeout = DefaultBackendResponseTimeout.String()
 	}
 	if config.BackendTCPKeepAlive == "" {
 		config.BackendTCPKeepAlive = "5s"
@@ -212,6 +219,10 @@ func newMemcacheProxy(tc *module.Config, wg *sync.WaitGroup, ctx context.Context
 		return nil, fmt.Errorf("max_item_size must be greater than zero")
 	}
 	p.connectTimeout, err = time.ParseDuration(config.ConnectTimeout)
+	if err != nil {
+		return nil, err
+	}
+	p.backendResponseTimeout, err = time.ParseDuration(config.BackendResponseTimeout)
 	if err != nil {
 		return nil, err
 	}
