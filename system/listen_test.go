@@ -1,6 +1,7 @@
 package system
 
 import (
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -11,6 +12,10 @@ import (
 )
 
 type testListener struct{}
+
+type errorListener struct {
+	err error
+}
 
 var tableflipTest struct {
 	sync.Once
@@ -28,6 +33,23 @@ func TestMain(m *testing.M) {
 
 func (testListener) Listen(network, address string) (net.Listener, error) {
 	return net.Listen(network, address)
+}
+
+func (l errorListener) Listen(string, string) (net.Listener, error) {
+	return nil, l.err
+}
+
+func createStaleUnixSocket(t *testing.T, path string) {
+	t.Helper()
+	addr := &net.UnixAddr{Name: path, Net: "unix"}
+	listener, err := net.ListenUnix("unix", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener.SetUnlinkOnClose(false)
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestListen_Unix(t *testing.T) {
@@ -53,17 +75,67 @@ func TestListen_Unix(t *testing.T) {
 		t.Errorf("Expected socket file %q to be removed after close", socketPath)
 	}
 
-	// 2. Test stale socket cleanup
-	// Create a dummy file at the socket path
-	if err := os.WriteFile(socketPath, []byte("stale"), 0644); err != nil {
-		t.Fatalf("Failed to create stale socket file: %v", err)
-	}
+	createStaleUnixSocket(t, socketPath)
 
 	l2, err := Listen(upg, "tcp", address)
 	if err != nil {
 		t.Fatalf("Listen with stale socket failed: %v", err)
 	}
 	_ = l2.Close()
+}
+
+func TestListen_UnixPreservesActiveSocket(t *testing.T) {
+	socketPath := filepath.Join(t.TempDir(), "active.sock")
+	owner, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Close()
+
+	if _, err := Listen(testListener{}, "tcp", "unix:"+socketPath); err == nil {
+		t.Fatal("expected active socket bind to fail")
+	}
+	if _, err := os.Lstat(socketPath); err != nil {
+		t.Fatalf("active socket was removed: %v", err)
+	}
+
+	client, err := net.Dial("unix", socketPath)
+	if err != nil {
+		t.Fatalf("active socket is no longer reachable: %v", err)
+	}
+	_ = client.Close()
+}
+
+func TestListen_UnixPreservesRegularFile(t *testing.T) {
+	socketPath := filepath.Join(t.TempDir(), "not-a-socket")
+	if err := os.WriteFile(socketPath, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := Listen(testListener{}, "tcp", "unix:"+socketPath); err == nil {
+		t.Fatal("expected regular file bind to fail")
+	}
+	content, err := os.ReadFile(socketPath)
+	if err != nil {
+		t.Fatalf("regular file was removed: %v", err)
+	}
+	if string(content) != "keep" {
+		t.Fatalf("regular file changed: %q", content)
+	}
+}
+
+func TestListen_UnixDoesNotCleanAfterOtherError(t *testing.T) {
+	socketPath := filepath.Join(t.TempDir(), "stale.sock")
+	createStaleUnixSocket(t, socketPath)
+
+	expectedErr := os.ErrPermission
+	_, err := Listen(errorListener{err: expectedErr}, "tcp", "unix:"+socketPath)
+	if !errors.Is(err, expectedErr) {
+		t.Fatalf("expected %v, got %v", expectedErr, err)
+	}
+	if _, err := os.Lstat(socketPath); err != nil {
+		t.Fatalf("socket was removed after unrelated error: %v", err)
+	}
 }
 
 func TestListen_RequiresUpgrader(t *testing.T) {
@@ -96,9 +168,7 @@ func TestInitTableflip(t *testing.T) {
 	defer func() { _ = l.Close() }()
 
 	socketPath := filepath.Join(tmpDir, "stale.sock")
-	if err := os.WriteFile(socketPath, []byte("stale"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	createStaleUnixSocket(t, socketPath)
 	unixListener, err := Listen(upg, "tcp", "unix:"+socketPath)
 	if err != nil {
 		t.Fatalf("Listen with stale socket failed: %v", err)
