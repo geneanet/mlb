@@ -372,10 +372,7 @@ func TestMemcacheProxyScatterGather(t *testing.T) {
 	proxy.ReceiveUpdate(backend.BackendUpdate{Kind: backend.UpdBackendAdded, Backend: b1, Address: b1.Address})
 	proxy.ReceiveUpdate(backend.BackendUpdate{Kind: backend.UpdBackendAdded, Backend: b2, Address: b2.Address})
 
-	// Wait for ring to update
-	testutil.Eventually(t, func() bool {
-		return len(proxy.backends.GetList()) == 2
-	}, 1*time.Second, 5*time.Millisecond)
+	waitForBackendConnections(t, proxy, b1.Address, b2.Address)
 
 	l, _ := net.Listen("tcp", "127.0.0.1:0")
 	defer l.Close()
@@ -601,9 +598,7 @@ func TestMemcacheProxyProtocol(t *testing.T) {
 
 	proxy.ReceiveUpdate(backend.BackendUpdate{Kind: backend.UpdBackendAdded, Backend: b1, Address: b1.Address})
 
-	testutil.Eventually(t, func() bool {
-		return len(proxy.backends.GetList()) == 1
-	}, 1*time.Second, 5*time.Millisecond)
+	waitForBackendConnections(t, proxy, b1.Address)
 
 	l, _ := net.Listen("tcp", "127.0.0.1:0")
 	defer l.Close()
@@ -1396,6 +1391,20 @@ func dummyMetrics() *Metrics {
 		cnxErrors: metrics.FeCnxErrors.WithLabelValues("test", "test"),
 		requests:  metrics.FeRequests.WithLabelValues("test", "test"),
 	}
+}
+
+func waitForBackendConnections(t *testing.T, proxy *MemcacheProxy, addresses ...string) {
+	t.Helper()
+	testutil.Eventually(t, func() bool {
+		proxy.backendConnectionPool.mutex.RLock()
+		defer proxy.backendConnectionPool.mutex.RUnlock()
+		for _, address := range addresses {
+			if len(proxy.backendConnectionPool.pools[address]) < proxy.backendMinConnections {
+				return false
+			}
+		}
+		return true
+	}, 2*time.Second, 5*time.Millisecond, "Backend connection pool not ready")
 }
 
 func TestMemcachePhantomResponse(t *testing.T) {

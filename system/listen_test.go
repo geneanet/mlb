@@ -4,10 +4,27 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+
+	"github.com/cloudflare/tableflip"
 )
 
 type testListener struct{}
+
+var tableflipTest struct {
+	sync.Once
+	upgrader *tableflip.Upgrader
+	err      error
+}
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if tableflipTest.upgrader != nil {
+		tableflipTest.upgrader.Stop()
+	}
+	os.Exit(code)
+}
 
 func (testListener) Listen(network, address string) (net.Listener, error) {
 	return net.Listen(network, address)
@@ -59,11 +76,13 @@ func TestInitTableflip(t *testing.T) {
 	tmpDir := t.TempDir()
 	pidFile := filepath.Join(tmpDir, "test.pid")
 
-	upg, err := InitTableflip(pidFile)
-	if err != nil {
-		t.Fatalf("InitTableflip failed: %v", err)
+	tableflipTest.Do(func() {
+		tableflipTest.upgrader, tableflipTest.err = InitTableflip(pidFile)
+	})
+	if tableflipTest.err != nil {
+		t.Fatalf("InitTableflip failed: %v", tableflipTest.err)
 	}
-	defer upg.Stop()
+	upg := tableflipTest.upgrader
 
 	if upg == nil {
 		t.Fatal("Expected non-nil upgrader")
