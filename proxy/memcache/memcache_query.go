@@ -3,6 +3,7 @@ package memcache
 import (
 	"bytes"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -21,6 +22,7 @@ type MemcacheQuery struct {
 	NoReply          bool
 	MultiLine        bool
 	deadline         time.Time
+	bufferPool       *sync.Pool
 }
 
 // NewMemcacheQuery creates a new MemcacheQuery with a unique ID.
@@ -40,7 +42,7 @@ func NewMemcacheQuery(item []byte, responseChan chan MemcacheResponse, responseC
 // the pooled buffer if one was used.
 func (q *MemcacheQuery) Release() {
 	if q.buffer != nil {
-		ReleaseBuffer(q.buffer)
+		releaseBufferToPool(q.buffer, q.bufferPool)
 		q.buffer = nil
 	}
 }
@@ -55,7 +57,7 @@ func (q MemcacheQuery) Reply(item []byte) error {
 func (q MemcacheQuery) ReplyWithBuffer(item []byte, buffer *bytes.Buffer) error {
 	if q.NoReply {
 		if buffer != nil {
-			ReleaseBuffer(buffer)
+			releaseBufferToPool(buffer, q.bufferPool)
 		}
 		return nil
 	}
@@ -68,7 +70,7 @@ func (q MemcacheQuery) ReplyWithBuffer(item []byte, buffer *bytes.Buffer) error 
 		return nil
 	case <-q.responseChanStop:
 		if buffer != nil {
-			ReleaseBuffer(buffer)
+			releaseBufferToPool(buffer, q.bufferPool)
 		}
 		return fmt.Errorf("response channel is closed")
 	}
@@ -93,7 +95,7 @@ type MemcacheResponse struct {
 // Release releases resources associated with the response.
 func (r *MemcacheResponse) Release() {
 	if r.buffer != nil {
-		ReleaseBuffer(r.buffer)
+		releaseBufferToPool(r.buffer, r.query.bufferPool)
 		r.buffer = nil
 	}
 }

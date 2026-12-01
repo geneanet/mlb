@@ -106,7 +106,7 @@ func NewMemcacheBackendConnection(pool *MemcacheBackendConnectionPool, backend *
 	go func() {
 		defer mbc.AbortInflightQueries()
 		batch := make([]MemcacheQuery, 0, 32)
-		writer := NewMemcacheProtocolWriter(mbc.conn, mbc.pool.proxy.bufferSize)
+		writer := mbc.pool.proxy.newProtocolWriter(mbc.conn)
 		defer writer.Release()
 		for {
 			select {
@@ -183,18 +183,17 @@ func NewMemcacheBackendConnection(pool *MemcacheBackendConnectionPool, backend *
 	// Read backend responses and send them to the client
 	go func() {
 		defer mbc.AbortInflightQueries()
-		reader := NewMemcacheProtocolReader(mbc.conn, mbc.pool.proxy.bufferSize, mbc.pool.proxy.maxItemSize)
+		reader := mbc.pool.proxy.newProtocolReader(mbc.conn)
 		defer reader.Release()
 
 		for {
-			respBuffer := bufferPool.Get().(*bytes.Buffer)
-			respBuffer.Reset()
+			respBuffer := mbc.pool.proxy.getBuffer()
 
 			var q MemcacheQuery
 			select {
 			case q = <-mbc.inFlight:
 			case <-mbc.ctx.Done():
-				ReleaseBuffer(respBuffer)
+				mbc.pool.proxy.releaseBuffer(respBuffer)
 				return
 			}
 
@@ -217,7 +216,7 @@ func NewMemcacheBackendConnection(pool *MemcacheBackendConnectionPool, backend *
 
 			err := mbc.pool.proxy.readMemcacheResponseFull(reader, respBuffer, q)
 			if err != nil {
-				ReleaseBuffer(respBuffer)
+				mbc.pool.proxy.releaseBuffer(respBuffer)
 				if err != io.EOF && !errors.Is(err, net.ErrClosed) {
 					mbc.pool.proxy.log.Error().Str("peer", mbc.backend.Address).Err(err).Msg("Unexpected error while reading from the backend")
 				}
@@ -253,7 +252,7 @@ func NewMemcacheBackendConnection(pool *MemcacheBackendConnectionPool, backend *
 				mbc.hasCurrentQuery = false
 			} else {
 				// Already aborted by AbortInflightQueries
-				ReleaseBuffer(respBuffer)
+				mbc.pool.proxy.releaseBuffer(respBuffer)
 			}
 			mbc.inFlightMu.Unlock()
 		}
@@ -264,6 +263,7 @@ func NewMemcacheBackendConnection(pool *MemcacheBackendConnectionPool, backend *
 
 // Query sends a query to the backend.
 func (mbc *MemcacheBackendConnection) Query(q MemcacheQuery) error {
+	q.bufferPool = &mbc.pool.proxy.bufferPool
 	timeout := mbc.pool.proxy.backendResponseTimeout
 	if timeout <= 0 {
 		timeout = DefaultBackendResponseTimeout

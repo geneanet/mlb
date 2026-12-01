@@ -89,6 +89,9 @@ type MemcacheProxy struct {
 	backendTCPKeepAlive      time.Duration
 	flushBackendWhenAdded    bool
 	fieldsPool               *sync.Pool
+	readerPool               sync.Pool
+	writerPool               sync.Pool
+	bufferPool               sync.Pool
 	beMetricsCache           map[string]*Metrics
 	beMetricsMutex           sync.RWMutex
 	readyChan                chan struct{}
@@ -544,7 +547,7 @@ func (p *MemcacheProxy) handleConnection(connFront net.Conn, feMetrics *Metrics)
 	futureChanStop := make(chan struct{})
 	defer close(futureChanStop) // Ensure no backend will block trying to send replies if the client connection is closed
 	go func() {
-		writer := NewMemcacheProtocolWriter(connFront, p.bufferSize)
+		writer := p.newProtocolWriter(connFront)
 		defer writer.Release()
 
 		defer func() {
@@ -597,7 +600,7 @@ func (p *MemcacheProxy) handleConnection(connFront net.Conn, feMetrics *Metrics)
 	}()
 
 	// Read queries
-	reader := NewMemcacheProtocolReader(connFront, p.bufferSize, p.maxItemSize)
+	reader := p.newProtocolReader(connFront)
 	defer reader.Release()
 
 	for {
@@ -714,8 +717,7 @@ func (p *MemcacheProxy) handleConnection(connFront net.Conn, feMetrics *Metrics)
 			// ponytail: extract key and copy line BEFORE ReadFull, because ReadFull might reallocate reader.buffer
 			// making fields and line pointers dangling.
 			key := bytes.Clone(fields[1])
-			buf := bufferPool.Get().(*bytes.Buffer)
-			buf.Reset()
+			buf := p.getBuffer()
 			buf.Write(line)
 
 			// Read the data payload + trailing \r\n
@@ -723,7 +725,7 @@ func (p *MemcacheProxy) handleConnection(connFront net.Conn, feMetrics *Metrics)
 			if err != nil {
 				query.Release()
 				p.releaseFields(fieldsPtr)
-				ReleaseBuffer(buf)
+				p.releaseBuffer(buf)
 				return
 			}
 			feMetrics.bytesIn.Add(float64(len(payload)))
@@ -732,6 +734,7 @@ func (p *MemcacheProxy) handleConnection(connFront net.Conn, feMetrics *Metrics)
 			buf.Write(payload)
 			query.item = buf.Bytes()
 			query.buffer = buf
+			query.bufferPool = &p.bufferPool
 			p.forwardSingle(query, key)
 			p.releaseFields(fieldsPtr)
 			continue
@@ -758,8 +761,7 @@ func (p *MemcacheProxy) handleConnection(connFront net.Conn, feMetrics *Metrics)
 
 			// ponytail: extract key and copy line BEFORE ReadFull
 			key := bytes.Clone(fields[1])
-			buf := bufferPool.Get().(*bytes.Buffer)
-			buf.Reset()
+			buf := p.getBuffer()
 			buf.Write(line)
 
 			// Read the data payload + trailing \r\n
@@ -767,7 +769,7 @@ func (p *MemcacheProxy) handleConnection(connFront net.Conn, feMetrics *Metrics)
 			if err != nil {
 				query.Release()
 				p.releaseFields(fieldsPtr)
-				ReleaseBuffer(buf)
+				p.releaseBuffer(buf)
 				return
 			}
 			feMetrics.bytesIn.Add(float64(len(payload)))
@@ -776,6 +778,7 @@ func (p *MemcacheProxy) handleConnection(connFront net.Conn, feMetrics *Metrics)
 			buf.Write(payload)
 			query.item = buf.Bytes()
 			query.buffer = buf
+			query.bufferPool = &p.bufferPool
 			p.forwardSingle(query, key)
 			p.releaseFields(fieldsPtr)
 			continue
@@ -817,21 +820,21 @@ func (p *MemcacheProxy) handleConnection(connFront net.Conn, feMetrics *Metrics)
 		if len(fields) > 1 && (bytes.Equal(cmd, []byte("delete")) || bytes.Equal(cmd, []byte("incr")) || bytes.Equal(cmd, []byte("decr")) || bytes.Equal(cmd, []byte("touch")) || bytes.Equal(cmd, []byte("mg")) || bytes.Equal(cmd, []byte("md")) || bytes.Equal(cmd, []byte("ma")) || bytes.Equal(cmd, []byte("me"))) {
 			// Commands with a key are routed using the hash ring.
 			// ponytail: using pooled buffer instead of bytes.Clone
-			buf := bufferPool.Get().(*bytes.Buffer)
-			buf.Reset()
+			buf := p.getBuffer()
 			buf.Write(line)
 			query.item = buf.Bytes()
 			query.buffer = buf
+			query.bufferPool = &p.bufferPool
 			p.forwardSingle(query, fields[1])
 		} else {
 			// Commands without a key or unknown commands (e.g., stats, version, mn)
 			// are forwarded to a random backend.
 			// ponytail: using pooled buffer instead of bytes.Clone
-			buf := bufferPool.Get().(*bytes.Buffer)
-			buf.Reset()
+			buf := p.getBuffer()
 			buf.Write(line)
 			query.item = buf.Bytes()
 			query.buffer = buf
+			query.bufferPool = &p.bufferPool
 			p.forwardSingle(query, nil)
 		}
 		p.releaseFields(fieldsPtr)

@@ -233,16 +233,17 @@ func TestReadMemcacheResponseFull_MalformedHeaders(t *testing.T) {
 }
 
 func TestReleaseBuffer(t *testing.T) {
+	var pool sync.Pool
 	// 1. Test too small buffer
 	smallBuf := bytes.NewBuffer(make([]byte, 0, 1024))
-	ReleaseBuffer(smallBuf)
+	releaseBufferToPool(smallBuf, &pool)
 	// We can't easily check if it was put in the pool, but we can check if it was reset
 	// actually Reset() is called AFTER the check.
 
 	// 2. Test right size buffer
 	okBuf := bytes.NewBuffer(make([]byte, 0, 4096))
 	okBuf.WriteString("hello")
-	ReleaseBuffer(okBuf)
+	releaseBufferToPool(okBuf, &pool)
 	if okBuf.Len() != 0 {
 		t.Errorf("Expected buffer to be reset, got len %d", okBuf.Len())
 	}
@@ -250,22 +251,52 @@ func TestReleaseBuffer(t *testing.T) {
 	// 3. Test too big buffer
 	bigBuf := bytes.NewBuffer(make([]byte, 0, 128*1024))
 	bigBuf.WriteString("big")
-	ReleaseBuffer(bigBuf)
+	releaseBufferToPool(bigBuf, &pool)
 	if bigBuf.Len() != 3 {
 		t.Errorf("Expected buffer NOT to be reset (not released), got len %d", bigBuf.Len())
 	}
 }
 
 func TestMemcacheProtocolReader_Release_LargeBuffer(t *testing.T) {
-	r := NewMemcacheProtocolReader(bytes.NewReader(nil), 1024)
+	p := &MemcacheProxy{bufferSize: 1024}
+	r := p.newProtocolReader(bytes.NewReader(nil))
 	// Grow buffer to be very large
 	_, _ = r.ReadFull(128 * 1024) // This will read EOF but should grow the buffer
 	r.Release()
 
 	// Acquire a new reader, it shouldn't have the huge buffer if it came from the pool
-	r2 := NewMemcacheProtocolReader(bytes.NewReader(nil), 1024)
+	r2 := p.newProtocolReader(bytes.NewReader(nil))
 	if cap(r2.buffer) > 64*1024 {
 		t.Errorf("Expected reader buffer to be dropped, got cap %d", cap(r2.buffer))
 	}
 	r2.Release()
+}
+
+func TestMemcacheProxy_PoolsAreIsolated(t *testing.T) {
+	small := &MemcacheProxy{bufferSize: 8 * 1024}
+	large := &MemcacheProxy{bufferSize: 16 * 1024}
+
+	smallWriter := small.newProtocolWriter(io.Discard)
+	smallWriter.Release()
+	largeWriter := large.newProtocolWriter(io.Discard)
+	if largeWriter.Size() != 16*1024 {
+		t.Fatalf("large writer reused %d-byte buffer, want %d", largeWriter.Size(), 16*1024)
+	}
+	largeWriter.Release()
+
+	smallReader := small.newProtocolReader(bytes.NewReader(nil))
+	smallReader.Release()
+	largeReader := large.newProtocolReader(bytes.NewReader(nil))
+	if largeReader.br.Size() != 16*1024 {
+		t.Fatalf("large reader reused %d-byte buffer, want %d", largeReader.br.Size(), 16*1024)
+	}
+	largeReader.Release()
+
+	smallBuffer := small.getBuffer()
+	small.releaseBuffer(smallBuffer)
+	largeBuffer := large.getBuffer()
+	if largeBuffer.Cap() != 16*1024 {
+		t.Fatalf("large buffer has capacity %d, want %d", largeBuffer.Cap(), 16*1024)
+	}
+	large.releaseBuffer(largeBuffer)
 }

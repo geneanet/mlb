@@ -8,33 +8,56 @@ import (
 	"sync"
 )
 
-var protocolReaderPool sync.Pool
-var protocolWriterPool sync.Pool
-
 // DefaultMaxItemSize is Memcache's conventional maximum item size.
 const DefaultMaxItemSize = 1024 * 1024
 
 // MemcacheProtocolWriter provides a high-level writer for Memcache protocol.
 type MemcacheProtocolWriter struct {
 	*bufio.Writer
+	pool *sync.Pool
 }
 
 // NewMemcacheProtocolWriter creates a new writer, potentially reusing one from the pool.
 func NewMemcacheProtocolWriter(writer io.Writer, bufferSize int) *MemcacheProtocolWriter {
-	if v := protocolWriterPool.Get(); v != nil {
+	return newMemcacheProtocolWriter(writer, bufferSize, nil)
+}
+
+func newMemcacheProtocolWriter(writer io.Writer, bufferSize int, pool *sync.Pool) *MemcacheProtocolWriter {
+	if pool != nil {
+		if v := pool.Get(); v != nil {
+			pw := v.(*MemcacheProtocolWriter)
+			pw.Reset(writer)
+			return pw
+		}
+	}
+	return &MemcacheProtocolWriter{
+		Writer: bufio.NewWriterSize(writer, bufferSize),
+		pool:   pool,
+	}
+}
+
+func (p *MemcacheProxy) newProtocolWriter(writer io.Writer) *MemcacheProtocolWriter {
+	bufferSize := p.bufferSize
+	if bufferSize <= 0 {
+		bufferSize = 16384
+	}
+	if v := p.writerPool.Get(); v != nil {
 		pw := v.(*MemcacheProtocolWriter)
 		pw.Reset(writer)
 		return pw
 	}
 	return &MemcacheProtocolWriter{
 		Writer: bufio.NewWriterSize(writer, bufferSize),
+		pool:   &p.writerPool,
 	}
 }
 
 // Release returns the internal bufio.Writer to the pool.
 func (pw *MemcacheProtocolWriter) Release() {
 	pw.Reset(nil)
-	protocolWriterPool.Put(pw)
+	if pw.pool != nil {
+		pw.pool.Put(pw)
+	}
 }
 
 // MemcacheProtocolReader handles reading from a memcache connection with minimal allocations.
@@ -45,6 +68,7 @@ type MemcacheProtocolReader struct {
 	br          *bufio.Reader
 	buffer      []byte
 	maxItemSize int
+	pool        *sync.Pool
 }
 
 // NewMemcacheProtocolReader acquires a MemcacheProtocolReader from the pool or creates a new one.
@@ -53,23 +77,43 @@ func NewMemcacheProtocolReader(r io.Reader, bufferSize int, maxItemSize ...int) 
 	if len(maxItemSize) > 0 && maxItemSize[0] > 0 {
 		maxSize = maxItemSize[0]
 	}
+	return newMemcacheProtocolReader(r, bufferSize, maxSize, nil)
+}
+
+func newMemcacheProtocolReader(r io.Reader, bufferSize, maxSize int, pool *sync.Pool) *MemcacheProtocolReader {
 	var pr *MemcacheProtocolReader
-	if v := protocolReaderPool.Get(); v != nil {
-		pr = v.(*MemcacheProtocolReader)
-		pr.br.Reset(r)
-		// ponytail: if the buffer was pruned in Release, re-initialize it
-		if pr.buffer == nil {
-			pr.buffer = make([]byte, 0, bufferSize)
+	if pool != nil {
+		if v := pool.Get(); v != nil {
+			pr = v.(*MemcacheProtocolReader)
+			pr.br.Reset(r)
+			// ponytail: if the buffer was pruned in Release, re-initialize it
+			if pr.buffer == nil {
+				pr.buffer = make([]byte, 0, bufferSize)
+			}
 		}
-	} else {
+	}
+	if pr == nil {
 		pr = &MemcacheProtocolReader{
 			br:     bufio.NewReaderSize(r, bufferSize),
 			buffer: make([]byte, 0, bufferSize),
 		}
 	}
 	pr.maxItemSize = maxSize
+	pr.pool = pool
 	pr.buffer = pr.buffer[:0]
 	return pr
+}
+
+func (p *MemcacheProxy) newProtocolReader(r io.Reader) *MemcacheProtocolReader {
+	bufferSize := p.bufferSize
+	if bufferSize <= 0 {
+		bufferSize = 16384
+	}
+	maxItemSize := p.maxItemSize
+	if maxItemSize <= 0 {
+		maxItemSize = DefaultMaxItemSize
+	}
+	return newMemcacheProtocolReader(r, bufferSize, maxItemSize, &p.readerPool)
 }
 
 // Release returns the reader to the pool.
@@ -81,7 +125,9 @@ func (r *MemcacheProtocolReader) Release() {
 	if cap(r.buffer) > 64*1024 {
 		r.buffer = nil
 	}
-	protocolReaderPool.Put(r)
+	if r.pool != nil {
+		r.pool.Put(r)
+	}
 }
 
 // ReadLine reads a line terminated by LF (and optionally CR) and returns it.
@@ -119,20 +165,32 @@ func (r *MemcacheProtocolReader) ReadFull(n int) ([]byte, error) {
 	return r.buffer[start:], err
 }
 
-var bufferPool = sync.Pool{
-	New: func() any {
-		return bytes.NewBuffer(make([]byte, 0, 4096))
-	},
+func (p *MemcacheProxy) getBuffer() *bytes.Buffer {
+	if v := p.bufferPool.Get(); v != nil {
+		buf := v.(*bytes.Buffer)
+		buf.Reset()
+		return buf
+	}
+	bufferSize := p.bufferSize
+	if bufferSize < 4096 {
+		bufferSize = 4096
+	}
+	return bytes.NewBuffer(make([]byte, 0, bufferSize))
 }
 
-// ReleaseBuffer returns a buffer to the pool.
-func ReleaseBuffer(b *bytes.Buffer) {
+func (p *MemcacheProxy) releaseBuffer(b *bytes.Buffer) {
+	releaseBufferToPool(b, &p.bufferPool)
+}
+
+func releaseBufferToPool(b *bytes.Buffer, pool *sync.Pool) {
 	// Do not put the buffer back in the pool if too small or too big
 	if b == nil || b.Cap() < 4096 || b.Cap() > 64*1024 {
 		return
 	}
 	b.Reset()
-	bufferPool.Put(b)
+	if pool != nil {
+		pool.Put(b)
+	}
 }
 
 // getFields splits a line into fields by spaces, reusing a slice from a pool.
